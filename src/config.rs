@@ -168,20 +168,17 @@ pub fn collection_name(repo_slug: &str, embed_model: &str, dims: usize) -> Strin
 }
 
 fn sanitize(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if c.is_ascii_alphanumeric() || c == '-' {
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "x".into()
-    } else {
-        trimmed.to_owned()
-    }
+    let mapped: String = raw
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || c == '-' => c.to_ascii_lowercase(),
+            _ => '_',
+        })
+        .collect();
+    Some(mapped.trim_matches('_'))
+        .filter(|trimmed| !trimmed.is_empty())
+        .unwrap_or("x")
+        .to_owned()
 }
 
 /// Rejects refs that could be mistaken for options or carry control characters.

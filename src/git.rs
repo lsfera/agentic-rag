@@ -102,32 +102,10 @@ impl GitRepo {
         let out = self
             .run(&["ls-tree", "-r", "-l", "-z", "--full-tree", commit])
             .await?;
-        let mut entries = Vec::new();
-        for record in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-            let bad = || GitError::Parse(String::from_utf8_lossy(record).into_owned());
-            let tab = record.iter().position(|&b| b == b'\t').ok_or_else(bad)?;
-            let meta = std::str::from_utf8(&record[..tab]).map_err(|_| bad())?;
-            let Some(path) = utf8_path(&record[tab + 1..]) else {
-                continue;
-            };
-            let mut fields = meta.split_whitespace();
-            let (Some(mode), Some(kind), Some(blob), Some(size)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                return Err(bad());
-            };
-            // 120000 is a symlink: its "content" is a path, not source.
-            if kind != "blob" || mode == "120000" {
-                continue;
-            }
-            let size = size.parse().map_err(|_| bad())?;
-            entries.push(TreeEntry {
-                path: path.to_owned(),
-                blob: blob.to_owned(),
-                size,
-            });
-        }
-        Ok(entries)
+        out.split(|&b| b == 0)
+            .filter(|r| !r.is_empty())
+            .filter_map(|r| parse_tree_record(r).transpose())
+            .collect()
     }
 
     /// Paths that differ between two commits. Renames appear as a delete plus an add.
@@ -180,6 +158,32 @@ impl GitRepo {
         }
         parse_batch(&output.stdout, blobs.len())
     }
+}
+
+/// Parses one `ls-tree -l` record, `<mode> <type> <sha> <size>\t<path>`. `None` for entries
+/// that are not indexable files.
+fn parse_tree_record(record: &[u8]) -> Result<Option<TreeEntry>, GitError> {
+    let bad = || GitError::Parse(String::from_utf8_lossy(record).into_owned());
+    let tab = record.iter().position(|&b| b == b'\t').ok_or_else(bad)?;
+    let meta = std::str::from_utf8(&record[..tab]).map_err(|_| bad())?;
+    let Some(path) = utf8_path(&record[tab + 1..]) else {
+        return Ok(None);
+    };
+    let mut fields = meta.split_whitespace();
+    let (Some(mode), Some(kind), Some(blob), Some(size)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(bad());
+    };
+    // 120000 is a symlink: its "content" is a path, not source.
+    if kind != "blob" || mode == "120000" {
+        return Ok(None);
+    }
+    Ok(Some(TreeEntry {
+        path: path.to_owned(),
+        blob: blob.to_owned(),
+        size: size.parse().map_err(|_| bad())?,
+    }))
 }
 
 /// Paths travel through the API as JSON strings, so a file named otherwise is not indexed.

@@ -154,20 +154,13 @@ impl Indexer {
         for batch in targets.chunks(FILES_PER_BATCH) {
             let blobs: Vec<String> = batch.iter().map(|e| e.blob.clone()).collect();
             let contents = self.repo.read_blobs(&blobs).await?;
-            for (entry, bytes) in batch.iter().zip(contents) {
-                let Some(lang) = scope::classify(&entry.path) else {
-                    continue;
-                };
-                if scope::is_probably_binary(&bytes) {
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(bytes) else {
-                    tracing::debug!(path = entry.path, "skipping non-UTF-8 file");
-                    continue;
-                };
-                pending.extend(self.chunker.chunk(&entry.path, lang, &text));
-                files_indexed += 1;
-            }
+            let chunked: Vec<Vec<Chunk>> = batch
+                .iter()
+                .zip(contents)
+                .filter_map(|(entry, bytes)| self.chunk_file(entry, bytes))
+                .collect();
+            files_indexed += chunked.len();
+            pending.extend(chunked.into_iter().flatten());
             while pending.len() >= self.embed_batch {
                 let rest = pending.split_off(self.embed_batch);
                 chunks_written += self
@@ -207,6 +200,18 @@ impl Indexer {
             chunks_written,
             meta: new_meta,
         })
+    }
+
+    /// The chunks of one file, or `None` if its content is not indexable text.
+    fn chunk_file(&self, entry: &TreeEntry, bytes: Vec<u8>) -> Option<Vec<Chunk>> {
+        let lang = scope::classify(&entry.path)?;
+        if scope::is_probably_binary(&bytes) {
+            return None;
+        }
+        String::from_utf8(bytes)
+            .inspect_err(|_| tracing::debug!(path = entry.path, "skipping non-UTF-8 file"))
+            .ok()
+            .map(|text| self.chunker.chunk(&entry.path, lang, &text))
     }
 
     fn settings(&self) -> String {

@@ -50,7 +50,6 @@ impl Chunker {
     /// Chunks hold between `min_chars` and `max_chars` characters where the structure allows.
     pub fn new(min_chars: usize, max_chars: usize) -> Result<Self, ChunkerError> {
         let config = || ChunkConfig::new(min_chars..max_chars);
-        let mut code = HashMap::new();
         let grammars: [(Grammar, &'static str, tree_sitter_language::LanguageFn); 7] = [
             (Grammar::Rust, "rust", tree_sitter_rust::LANGUAGE),
             (
@@ -68,14 +67,17 @@ impl Chunker {
             (Grammar::Go, "go", tree_sitter_go::LANGUAGE),
             (Grammar::Csharp, "csharp", tree_sitter_c_sharp::LANGUAGE),
         ];
-        for (grammar, name, language) in grammars {
-            let splitter =
-                CodeSplitter::new(language, config()).map_err(|source| ChunkerError {
-                    grammar: name,
-                    source,
-                })?;
-            code.insert(grammar, splitter);
-        }
+        let code = grammars
+            .into_iter()
+            .map(|(grammar, name, language)| {
+                CodeSplitter::new(language, config())
+                    .map(|splitter| (grammar, splitter))
+                    .map_err(|source| ChunkerError {
+                        grammar: name,
+                        source,
+                    })
+            })
+            .collect::<Result<HashMap<_, _>, _>>()?;
         Ok(Self {
             sizes: (min_chars, max_chars),
             code,

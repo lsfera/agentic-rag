@@ -141,9 +141,7 @@ impl ChunkPayload {
 pub(crate) fn point_uuid(chunk_id: &str, generation: u64) -> uuid::Uuid {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{chunk_id}:{generation}").as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_random_bytes(bytes).into_uuid()
+    uuid::Builder::from_random_bytes(std::array::from_fn(|i| digest[i])).into_uuid()
 }
 
 #[cfg(test)]
@@ -153,6 +151,11 @@ mod tests {
     #[test]
     fn point_ids_differ_per_generation_and_are_deterministic() {
         assert_eq!(point_uuid("abc", 1), point_uuid("abc", 1));
+        // Stored points are addressed by these ids: the derivation must not drift.
+        assert_eq!(
+            point_uuid("abc", 1).to_string(),
+            "bfcf0b9c-be9d-4208-b2cd-dd9a01c31a9a"
+        );
         assert_ne!(point_uuid("abc", 1), point_uuid("abc", 2));
         assert_ne!(point_uuid("abc", 1), point_uuid("abd", 1));
     }
