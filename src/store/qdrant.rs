@@ -346,12 +346,16 @@ impl Store for QdrantStore {
         generation: u64,
         limit: usize,
         lang: Option<Lang>,
+        paths: Option<Vec<String>>,
     ) -> BoxFut<'_, Result<Vec<Hit>, StoreError>> {
         Box::pin(async move {
             let collection = self.chunks()?.to_owned();
             let mut conditions = visible_at(generation);
             if let Some(lang) = lang {
                 conditions.push(Condition::matches("lang", lang.as_str().to_owned()));
+            }
+            if let Some(paths) = paths {
+                conditions.push(Condition::matches("path", paths));
             }
             let reply = self
                 .client

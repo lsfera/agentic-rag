@@ -85,6 +85,8 @@ The image runs `agentic-rag healthcheck` as its Docker `HEALTHCHECK`, because it
     (`Store::rollback_above`).
 - **Incremental:** `git diff --name-only <indexed_sha> <new_sha>` limits the work to changed
   files. If the old commit is gone (force-push, shallow fetch), it rebuilds everything.
+- **Path filters:** `path_glob` is resolved against the files of the indexed commit and
+  applied inside the store, so low-ranking matches are not lost.
 - **Point ids** are derived from (chunk id, generation). A chunk re-added later therefore
   never overwrites the copy that older readers still use.
 - **Why not rig-qdrant for storage:** it assigns random point ids and has no delete API,

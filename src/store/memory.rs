@@ -167,6 +167,7 @@ impl Store for MemoryStore {
         generation: u64,
         limit: usize,
         lang: Option<Lang>,
+        paths: Option<Vec<String>>,
     ) -> BoxFut<'_, Result<Vec<Hit>, StoreError>> {
         Box::pin(async move {
             self.with(|i| {
@@ -175,6 +176,7 @@ impl Store for MemoryStore {
                     .iter()
                     .filter(|(p, _)| p.visible_at(generation))
                     .filter(|(p, _)| lang.is_none_or(|l| p.lang == l))
+                    .filter(|(p, _)| paths.as_ref().is_none_or(|ps| ps.contains(&p.path)))
                     .map(|(p, v)| Hit {
                         chunk: p.clone().into_chunk(),
                         score: cosine(&vector, v),

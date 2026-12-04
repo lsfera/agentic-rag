@@ -73,12 +73,14 @@ pub trait Store: Send + Sync {
     /// Deletes chunks invisible at generation `oldest` and later. `oldest` must be the oldest
     /// generation a reader can still be pinned to.
     fn gc(&self, oldest: u64) -> BoxFut<'_, Result<(), StoreError>>;
+    /// The nearest chunks visible at `generation`, optionally only of `lang` and `paths`.
     fn search(
         &self,
         vector: Vec<f32>,
         generation: u64,
         limit: usize,
         lang: Option<Lang>,
+        paths: Option<Vec<String>>,
     ) -> BoxFut<'_, Result<Vec<Hit>, StoreError>>;
     fn get(&self, id: String, generation: u64) -> BoxFut<'_, Result<Option<Chunk>, StoreError>>;
     fn count(&self, generation: u64) -> BoxFut<'_, Result<u64, StoreError>>;

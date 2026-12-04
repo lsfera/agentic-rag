@@ -16,10 +16,10 @@ use crate::contract::{
 use crate::embed::{EmbedError, Embedder};
 use crate::git::{GitError, GitRepo};
 use crate::index::{IndexError, Indexer};
+use crate::scope;
 use crate::store::{IndexMeta, Store, StoreError};
 
-/// How many candidates to fetch per requested result when a glob post-filter applies.
-const GLOB_OVERSAMPLE: usize = 8;
+/// Candidates fetched for a glob post-filter when the store cannot be filtered by path.
 const MAX_CANDIDATES: usize = 256;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -339,6 +339,17 @@ impl Service {
             .clone()
             .ok_or(ToolError::NotIndexed)?;
 
+        let paths = match &glob {
+            Some(glob) => self.matching_paths(&meta.indexed_sha, glob).await,
+            None => None,
+        };
+        if paths.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(SearchCodeOutput {
+                indexed_sha: meta.indexed_sha,
+                results: Vec::new(),
+            });
+        }
+
         let embedded = self.embedder.embed(vec![query.to_owned()]).await;
         self.note_embed(&embedded);
         let vector = embedded
@@ -347,14 +358,14 @@ impl Service {
             .ok_or_else(|| ToolError::Unavailable("embedding backend returned nothing".into()))?;
 
         let k = k as usize;
-        let limit = if glob.is_some() {
-            (k * GLOB_OVERSAMPLE).min(MAX_CANDIDATES)
+        let limit = if glob.is_some() && paths.is_none() {
+            MAX_CANDIDATES
         } else {
             k
         };
         let hits = self
             .store
-            .search(vector, meta.generation, limit, input.lang)
+            .search(vector, meta.generation, limit, input.lang, paths)
             .await;
         self.note_store(&hits);
         let hits = hits.map_err(store_unavailable)?;
@@ -378,6 +389,23 @@ impl Service {
             indexed_sha: meta.indexed_sha,
             results,
         })
+    }
+
+    /// The indexable files of `commit` that `glob` matches, so the store can filter on them
+    /// and no match is lost for ranking low. `None` if git no longer has the commit.
+    async fn matching_paths(&self, commit: &str, glob: &GlobMatcher) -> Option<Vec<String>> {
+        match self.repo.ls_tree(commit).await {
+            Ok(tree) => Some(
+                tree.into_iter()
+                    .map(|e| e.path)
+                    .filter(|p| scope::classify(p).is_some() && glob.is_match(p))
+                    .collect(),
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, commit, "cannot list files; filtering top hits only");
+                None
+            }
+        }
     }
 
     pub async fn get_chunk(&self, id: String) -> Result<ChunkOutput, ToolError> {

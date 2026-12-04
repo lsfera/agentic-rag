@@ -447,6 +447,43 @@ async fn searches_during_garbage_collection_still_see_the_previous_index() {
 }
 
 #[tokio::test]
+async fn a_narrow_glob_finds_matches_that_rank_far_down() {
+    let h = Harness::new(&[]).await;
+    for i in 0..40 {
+        h.repo.write(
+            &format!("src/m{i}.rs"),
+            format!("pub fn parse_config_{i}() {{ /* parse config */ }}\n"),
+        );
+    }
+    h.repo.write(
+        "docs/adr/0001-disks.md",
+        "# Storage\n\nUnrelated words about spinning disks.\n",
+    );
+    h.repo.commit("many matches, one decision");
+    h.reindex().await;
+
+    let paths = top_paths(
+        &h,
+        SearchCodeInput {
+            k: Some(4),
+            path_glob: Some("docs/adr/**".into()),
+            ..query("parse config")
+        },
+    )
+    .await;
+    assert_eq!(paths, ["docs/adr/0001-disks.md"]);
+    let none = top_paths(
+        &h,
+        SearchCodeInput {
+            path_glob: Some("nowhere/**".into()),
+            ..query("parse config")
+        },
+    )
+    .await;
+    assert!(none.is_empty(), "{none:?}");
+}
+
+#[tokio::test]
 async fn a_missing_base_ref_is_degraded_until_it_appears() {
     let h = Harness::new(&[("RAG_BASE_REF", "origin/main")]).await;
     let sha = h.repo.seed();
@@ -556,11 +593,12 @@ impl Store for TestStore {
         generation: u64,
         limit: usize,
         lang: Option<Lang>,
+        paths: Option<Vec<String>>,
     ) -> BoxFut<'_, Result<Vec<Hit>, StoreError>> {
         if self.fail_search.load(Ordering::SeqCst) {
             return Box::pin(async { Err(StoreError::Unavailable("injected outage".into())) });
         }
-        self.inner.search(vector, generation, limit, lang)
+        self.inner.search(vector, generation, limit, lang, paths)
     }
     fn get(&self, id: String, generation: u64) -> BoxFut<'_, Result<Option<Chunk>, StoreError>> {
         self.inner.get(id, generation)
