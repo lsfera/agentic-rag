@@ -538,6 +538,27 @@ async fn a_store_outage_degrades_health_until_a_search_succeeds() {
     assert_eq!(service.health().status, HealthStatus::Ok);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_non_utf8_path_is_skipped() {
+    use std::os::unix::ffi::OsStrExt;
+    let h = Harness::new(&[]).await;
+    h.repo.seed();
+    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.rs");
+    std::fs::write(h.repo.path().join(odd), "pub fn odd() {}\n").unwrap();
+    h.repo.commit("latin-1 file name");
+    let status = h.reindex().await;
+    assert_eq!(status.state, ReindexState::Idle, "{status:?}");
+
+    // Also when it shows up in an incremental diff.
+    std::fs::write(h.repo.path().join(odd), "pub fn odder() {}\n").unwrap();
+    h.repo.write("src/new.rs", "pub fn brand_new() {}\n");
+    let sha = h.repo.commit("change both");
+    let status = h.reindex().await;
+    assert_eq!(status.state, ReindexState::Idle, "{status:?}");
+    assert_eq!(status.indexed_sha, Some(sha));
+}
+
 /// A [`MemoryStore`] that can stop right after `gc` until told to continue, or fail searches.
 #[derive(Default)]
 struct TestStore {
