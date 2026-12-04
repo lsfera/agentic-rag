@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use globset::{GlobBuilder, GlobMatcher};
 use tokio::sync::{Mutex, OnceCell, RwLock};
+use tokio::time::{Instant, timeout_at};
 
 use crate::config::collection_name;
 use crate::contract::{
@@ -75,6 +76,8 @@ impl Problems {
 pub struct ServiceConfig {
     pub repo_slug: String,
     pub base_ref: String,
+    /// Longest a tool call waits for the backends, far below what indexing allows.
+    pub query_timeout: Duration,
 }
 
 pub struct Service {
@@ -317,6 +320,19 @@ impl Service {
         })
     }
 
+    /// [`Service::ensure_ready`] for a caller that cannot wait as long as startup does.
+    async fn ready_by(&self, deadline: Instant) -> Result<(), ToolError> {
+        timeout_at(deadline, self.ensure_ready())
+            .await
+            .map_err(|_| {
+                ToolError::Unavailable(format!(
+                    "backends not ready within {:?}",
+                    self.cfg.query_timeout
+                ))
+            })?
+            .map_err(|e| ToolError::Unavailable(e.to_string()))
+    }
+
     pub async fn search(&self, input: SearchCodeInput) -> Result<SearchCodeOutput, ToolError> {
         let query = input.query.trim();
         if query.is_empty() {
@@ -335,9 +351,8 @@ impl Service {
         }
         let glob = input.path_glob.as_deref().map(compile_glob).transpose()?;
 
-        self.ensure_ready()
-            .await
-            .map_err(|e| ToolError::Unavailable(e.to_string()))?;
+        let deadline = Instant::now() + self.cfg.query_timeout;
+        self.ready_by(deadline).await?;
         let meta = self
             .meta
             .read()
@@ -356,7 +371,9 @@ impl Service {
             });
         }
 
-        let embedded = self.embedder.embed(vec![query.to_owned()]).await;
+        let embedded = timeout_at(deadline, self.embedder.embed(vec![query.to_owned()]))
+            .await
+            .unwrap_or(Err(EmbedError::Timeout(self.cfg.query_timeout)));
         self.note_embed(&embedded);
         let vector = embedded
             .map_err(|e| ToolError::Unavailable(e.to_string()))?
@@ -421,9 +438,8 @@ impl Service {
                 "id must be 1..=128 characters".into(),
             ));
         }
-        self.ensure_ready()
-            .await
-            .map_err(|e| ToolError::Unavailable(e.to_string()))?;
+        self.ready_by(Instant::now() + self.cfg.query_timeout)
+            .await?;
         let meta = self
             .meta
             .read()

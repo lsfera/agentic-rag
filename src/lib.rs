@@ -50,6 +50,7 @@ pub fn build_service(
         ServiceConfig {
             repo_slug: config.repo_slug.clone(),
             base_ref: config.base_ref.clone(),
+            query_timeout: config.query_timeout,
         },
         repo,
         indexer,

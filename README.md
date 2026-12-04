@@ -45,6 +45,7 @@ ref cannot be resolved it keeps retrying and stays `degraded`.
 | `RAG_EMBED_MODEL` | `bge-m3` | Ollama embedding model. It is part of the collection name. |
 | `RAG_EMBED_DIMS` | known per model, else probed | Embedding width. |
 | `RAG_EMBED_TIMEOUT_SECS` | `120` | Longest one embedding request may take. A timed-out request is not retried. |
+| `RAG_QUERY_TIMEOUT_SECS` | `15` | Longest a tool call waits for the backends before it fails. |
 | `QDRANT_URL` | `http://qdrant:6334` | Qdrant **gRPC** URL. |
 | `RAG_REPO_SLUG` | directory name | `owner/name`. It is part of the collection name. |
 | `RAG_LISTEN` | `0.0.0.0:8080` | HTTP listen address. |

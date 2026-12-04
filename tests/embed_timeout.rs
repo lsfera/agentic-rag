@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agentic_rag::contract::{HealthStatus, ReindexState};
+use agentic_rag::contract::{HealthStatus, ReindexState, SearchCodeInput};
 use agentic_rag::embed::{EmbedError, Embedder, OllamaEmbedder};
+use agentic_rag::service::ToolError;
 use agentic_rag::store::MemoryStore;
 use common::TestRepo;
 use tokio::net::TcpListener;
@@ -80,4 +81,65 @@ async fn a_reindex_against_a_silent_backend_fails_and_can_be_started_again() {
         assert!(status.error.unwrap().contains("did not answer within"));
     }
     assert_eq!(service.health().status, HealthStatus::Degraded);
+}
+
+#[tokio::test]
+async fn a_search_gives_up_long_before_indexing_would() {
+    let repo = TestRepo::new();
+    repo.seed();
+    let embedder = common::TestEmbedder::new();
+    let service = agentic_rag::build_service(
+        &common::config(repo.path(), &[("RAG_QUERY_TIMEOUT_SECS", "1")]),
+        Arc::clone(&embedder) as Arc<dyn Embedder>,
+        Arc::new(MemoryStore::default()),
+    )
+    .unwrap();
+    service.start_reindex(None).await.unwrap();
+    common::wait_finished(&service).await;
+
+    // The backend stops answering; the embedder itself would wait indefinitely.
+    embedder.set_gate(false);
+    let result = tokio::time::timeout(GUARD, service.search(query()))
+        .await
+        .expect("the search hung");
+    assert!(
+        matches!(&result, Err(ToolError::Unavailable(m)) if m.contains("did not answer within 1s")),
+        "{result:?}"
+    );
+    assert_eq!(service.health().status, HealthStatus::Degraded);
+
+    embedder.set_gate(true);
+    service.search(query()).await.unwrap();
+    assert_eq!(service.health().status, HealthStatus::Ok);
+}
+
+#[tokio::test]
+async fn a_search_does_not_wait_for_a_silent_backend_to_become_ready() {
+    let (url, _) = silent_backend().await;
+    let repo = TestRepo::new();
+    repo.seed();
+    // An unknown model needs a width probe, which the long indexing timeout governs.
+    let unknown = OllamaEmbedder::new(&url, "some-model", None);
+    let service = agentic_rag::build_service(
+        &common::config(repo.path(), &[("RAG_QUERY_TIMEOUT_SECS", "1")]),
+        Arc::new(unknown),
+        Arc::new(MemoryStore::default()),
+    )
+    .unwrap();
+    let result = tokio::time::timeout(GUARD, service.search(query()))
+        .await
+        .expect("the search hung");
+    assert!(
+        matches!(result, Err(ToolError::Unavailable(_))),
+        "{result:?}"
+    );
+}
+
+fn query() -> SearchCodeInput {
+    SearchCodeInput {
+        query: "parse config".into(),
+        k: None,
+        path_glob: None,
+        lang: None,
+    }
 }
