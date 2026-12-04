@@ -152,10 +152,10 @@ impl Store for MemoryStore {
         })
     }
 
-    fn gc(&self, committed: u64) -> BoxFut<'_, Result<(), StoreError>> {
+    fn gc(&self, oldest: u64) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async move {
             self.with(|i| {
-                i.points.retain(|(p, _)| p.valid_to > committed);
+                i.points.retain(|(p, _)| p.valid_to > oldest);
                 Ok(())
             })
         })

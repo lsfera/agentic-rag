@@ -68,7 +68,8 @@ impl Indexer {
 
     /// Brings the index to commit `to_sha`. The store must already be `ensure`d.
     ///
-    /// Readers keep seeing the previous generation until the final `save_meta`.
+    /// Readers keep seeing the previous generation until the final `save_meta`, and those
+    /// that pinned it can still finish afterwards: it is collected by the next commit.
     pub async fn reindex(&self, to_sha: &str) -> Result<IndexOutcome, IndexError> {
         let dims = self.embedder.dims().await?;
         let meta = self.store.load_meta().await?;
@@ -179,9 +180,12 @@ impl Indexer {
             contract_version: CONTRACT_VERSION,
         };
         self.store.save_meta(new_meta.clone()).await?;
-        if let Err(e) = self.store.gc(generation).await {
+        // Collect only what the *previous* generation no longer sees. The service switches
+        // readers to `generation` after this returns, and searches in flight stay pinned to
+        // `committed`, so its chunks must survive until the next commit.
+        if let Err(e) = self.store.gc(committed).await {
             // Leftovers are invisible to readers and removed by the next successful gc.
-            tracing::warn!(error = %e, generation, "garbage collection failed");
+            tracing::warn!(error = %e, generation = committed, "garbage collection failed");
         }
 
         Ok(IndexOutcome {

@@ -2,10 +2,16 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use agentic_rag::chunk::Chunk;
 use agentic_rag::contract::{HealthStatus, Lang, ReindexState, SearchCodeInput};
+use agentic_rag::embed::BoxFut;
 use agentic_rag::service::{ReindexError, ToolError};
-use agentic_rag::store::{IndexMeta, Store};
-use common::Harness;
+use agentic_rag::store::{Hit, IndexMeta, MemoryStore, Store, StoreError};
+use common::{Harness, TestEmbedder, TestRepo};
+use tokio::sync::Notify;
 
 fn query(q: &str) -> SearchCodeInput {
     SearchCodeInput {
@@ -172,12 +178,13 @@ async fn full_then_incremental_reindex_follows_the_branch() {
         Err(ToolError::NotFound(hit.id.clone()))
     );
 
-    // Garbage collection leaves exactly the visible generation behind.
+    // Garbage collection keeps the visible generation, plus the replaced config and render
+    // chunks for readers still pinned to generation 1.
     let meta = h.store.load_meta().await.unwrap().unwrap();
     assert_eq!(meta.generation, 2);
     assert_eq!(
         h.store.point_count() as u64,
-        h.store.count(2).await.unwrap()
+        h.store.count(2).await.unwrap() + 2
     );
     assert_eq!(h.service.health().chunks, h.store.count(2).await.unwrap());
 
@@ -238,9 +245,10 @@ async fn a_failed_reindex_keeps_serving_the_previous_index_and_is_rolled_back() 
     assert_eq!(status.indexed_sha.as_deref(), Some(sha2.as_str()));
     let meta = h.store.load_meta().await.unwrap().unwrap();
     assert_eq!(meta.generation, 2);
+    // No partial writes are left: only generation 2 and the replaced render chunk.
     assert_eq!(
         h.store.point_count() as u64,
-        h.store.count(2).await.unwrap()
+        h.store.count(2).await.unwrap() + 1
     );
     let extras = top_paths(
         &h,
@@ -275,7 +283,11 @@ async fn an_unknown_previous_commit_triggers_a_full_rebuild() {
         h.embedder.texts_embedded() - before > total,
         "everything was re-embedded"
     );
-    assert_eq!(h.store.point_count() as u64, h.service.health().chunks);
+    // The whole previous generation is kept until the next commit.
+    assert_eq!(
+        h.store.point_count(),
+        total + h.service.health().chunks as usize
+    );
 }
 
 #[tokio::test]
@@ -371,4 +383,129 @@ async fn tool_arguments_are_validated() {
             .len(),
         1
     );
+}
+
+/// Regression: garbage collection used to delete the previous generation before the service
+/// switched readers to the new one, so searches in between lost every replaced chunk.
+#[tokio::test]
+async fn searches_during_garbage_collection_still_see_the_previous_index() {
+    let repo = TestRepo::new();
+    let sha1 = repo.seed();
+    let store = Arc::new(PausingGc::default());
+    let service = agentic_rag::build_service(
+        &common::config(repo.path(), &[]),
+        TestEmbedder::new(),
+        Arc::clone(&store) as Arc<dyn Store>,
+    )
+    .unwrap();
+    service.start_reindex(None).await.unwrap();
+    common::wait_finished(&service).await;
+    let render = || SearchCodeInput {
+        path_glob: Some("src/render.rs".into()),
+        k: Some(32),
+        ..query("render template")
+    };
+    let old = service.search(render()).await.unwrap().results.remove(0);
+
+    repo.write("src/render.rs", "pub fn render_markdown() {}\n");
+    let sha2 = repo.commit("replace render");
+    store.pause.store(true, Ordering::SeqCst);
+    service.start_reindex(None).await.unwrap();
+    // gc has run, but the reindex job has not yet switched readers to the new generation.
+    store.collected.notified().await;
+
+    let during = service.search(render()).await.unwrap();
+    assert_eq!(during.indexed_sha, sha1);
+    assert_eq!(
+        during.results.len(),
+        1,
+        "the replaced chunk is still served"
+    );
+    assert_eq!(during.results[0].id, old.id);
+    assert_eq!(
+        service.get_chunk(old.id.clone()).await.unwrap().indexed_sha,
+        sha1
+    );
+
+    store.resume.notify_one();
+    common::wait_finished(&service).await;
+    let after = service.search(render()).await.unwrap();
+    assert_eq!(after.indexed_sha, sha2);
+    assert!(after.results[0].snippet.contains("render_markdown"));
+    // A reader that pinned generation 1 before the switch can still finish.
+    assert!(store.get(old.id.clone(), 1).await.unwrap().is_some());
+
+    // The next commit collects it.
+    store.pause.store(false, Ordering::SeqCst);
+    repo.write("src/new.rs", "pub fn brand_new() {}\n");
+    repo.commit("add a file");
+    service.start_reindex(None).await.unwrap();
+    common::wait_finished(&service).await;
+    assert!(store.get(old.id, 1).await.unwrap().is_none());
+    assert_eq!(store.inner.point_count() as u64, service.health().chunks);
+}
+
+/// A [`MemoryStore`] that can stop right after `gc` until told to continue.
+#[derive(Default)]
+struct PausingGc {
+    inner: MemoryStore,
+    pause: AtomicBool,
+    collected: Notify,
+    resume: Notify,
+}
+
+impl Store for PausingGc {
+    fn ensure(&self, collection: &str, dims: usize) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.ensure(collection, dims)
+    }
+    fn collection(&self) -> Option<String> {
+        self.inner.collection()
+    }
+    fn load_meta(&self) -> BoxFut<'_, Result<Option<IndexMeta>, StoreError>> {
+        self.inner.load_meta()
+    }
+    fn save_meta(&self, meta: IndexMeta) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.save_meta(meta)
+    }
+    fn rollback_above(&self, committed: u64) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.rollback_above(committed)
+    }
+    fn insert(
+        &self,
+        generation: u64,
+        items: Vec<(Chunk, Vec<f32>)>,
+    ) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.insert(generation, items)
+    }
+    fn close_paths(&self, paths: Vec<String>, at: u64) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.close_paths(paths, at)
+    }
+    fn close_all(&self, at: u64) -> BoxFut<'_, Result<(), StoreError>> {
+        self.inner.close_all(at)
+    }
+    fn gc(&self, committed: u64) -> BoxFut<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.inner.gc(committed).await?;
+            if self.pause.load(Ordering::SeqCst) {
+                self.collected.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(())
+        })
+    }
+    fn search(
+        &self,
+        vector: Vec<f32>,
+        generation: u64,
+        limit: usize,
+        lang: Option<Lang>,
+    ) -> BoxFut<'_, Result<Vec<Hit>, StoreError>> {
+        self.inner.search(vector, generation, limit, lang)
+    }
+    fn get(&self, id: String, generation: u64) -> BoxFut<'_, Result<Option<Chunk>, StoreError>> {
+        self.inner.get(id, generation)
+    }
+    fn count(&self, generation: u64) -> BoxFut<'_, Result<u64, StoreError>> {
+        self.inner.count(generation)
+    }
 }

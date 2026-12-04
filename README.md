@@ -75,8 +75,10 @@ The image runs `agentic-rag healthcheck` as its Docker `HEALTHCHECK`, because it
   index generations, and readers pin the committed generation.
   - A reindex writes generation `g+1` next to `g`. New and changed files get new chunks,
     and the chunks of replaced or deleted files are closed at `g+1`.
-  - The reindex commits by saving the meta record, then garbage-collects.
-  - Searches therefore never see a half-built index.
+  - The reindex commits by saving the meta record, then garbage-collects the chunks that
+    generation `g` no longer sees. Chunks replaced by `g+1` stay until the next commit, so
+    searches still pinned to `g` can finish.
+  - Searches therefore never see a half-built or half-collected index.
   - A crashed or failed run is rolled back at the start of the next one
     (`Store::rollback_above`).
 - **Incremental:** `git diff --name-only <indexed_sha> <new_sha>` limits the work to changed

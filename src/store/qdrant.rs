@@ -319,7 +319,7 @@ impl Store for QdrantStore {
         })
     }
 
-    fn gc(&self, committed: u64) -> BoxFut<'_, Result<(), StoreError>> {
+    fn gc(&self, oldest: u64) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async move {
             let collection = self.chunks()?.to_owned();
             self.client
@@ -328,7 +328,7 @@ impl Store for QdrantStore {
                         .points(Filter::must([range(
                             "valid_to",
                             Range {
-                                lte: Some(committed as f64),
+                                lte: Some(oldest as f64),
                                 ..Default::default()
                             },
                         )]))

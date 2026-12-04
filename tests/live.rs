@@ -210,12 +210,10 @@ async fn live_qdrant_and_ollama() {
 
         let meta = store.load_meta().await.unwrap().unwrap();
         let visible = store.count(meta.generation).await.unwrap();
-        assert_eq!(
-            total_points(&admin, &collection).await,
-            visible,
-            "no leftovers after gc"
-        );
         assert_eq!(service.health().chunks, visible);
+        // The previous generation survives the commit for readers still pinned to it.
+        let previous = store.count(meta.generation - 1).await.unwrap();
+        assert!(previous > 0, "previous generation kept");
         let chunk = service.get_chunk(auth.results[0].id.clone()).await.unwrap();
         assert_eq!(chunk.path, "src/auth.rs");
         assert_eq!(chunk.indexed_sha, sha2);
@@ -223,6 +221,18 @@ async fn live_qdrant_and_ollama() {
             chunk
                 .content
                 .starts_with(auth.results[0].snippet.trim_end_matches('…').trim_end())
+        );
+
+        // The next commit only adds a file, so after it nothing but the live chunks remain.
+        repo.write("src/extra.rs", "pub fn extra() {}\n");
+        repo.commit("extra");
+        service.start_reindex(None).await.unwrap();
+        let status = common::wait_finished(&service).await;
+        assert_eq!(status.state, ReindexState::Idle, "{status:?}");
+        assert_eq!(
+            total_points(&admin, &collection).await,
+            service.health().chunks,
+            "no leftovers after gc"
         );
     });
     let outcome = body.await;

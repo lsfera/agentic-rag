@@ -4,8 +4,9 @@
 //! generations. Readers pin the committed generation `g` and see exactly the chunks with
 //! `valid_from <= g < valid_to`. A reindex writes generation `g + 1` next to `g`
 //! (new chunks get `valid_from = g + 1`; replaced ones get `valid_to = g + 1`), then commits
-//! by saving the meta record, then garbage-collects what `g + 1` no longer sees. Searches
-//! therefore never observe a half-built index, and a crashed reindex is undone by
+//! by saving the meta record, then garbage-collects what `g` no longer sees. What `g` sees is
+//! kept until the next commit, because readers may still be pinned to it. Searches therefore
+//! never observe a half-built or half-collected index, and a crashed reindex is undone by
 //! [`Store::rollback_above`].
 
 mod memory;
@@ -69,8 +70,9 @@ pub trait Store: Send + Sync {
     fn close_paths(&self, paths: Vec<String>, at: u64) -> BoxFut<'_, Result<(), StoreError>>;
     /// Hides every open chunk from generation `at` on.
     fn close_all(&self, at: u64) -> BoxFut<'_, Result<(), StoreError>>;
-    /// Deletes chunks invisible at `committed` and later.
-    fn gc(&self, committed: u64) -> BoxFut<'_, Result<(), StoreError>>;
+    /// Deletes chunks invisible at generation `oldest` and later. `oldest` must be the oldest
+    /// generation a reader can still be pinned to.
+    fn gc(&self, oldest: u64) -> BoxFut<'_, Result<(), StoreError>>;
     fn search(
         &self,
         vector: Vec<f32>,
