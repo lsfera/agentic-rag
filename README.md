@@ -133,3 +133,7 @@ cosign verify ghcr.io/<owner>/agentic-rag:X.Y.Z \
   --certificate-identity-regexp 'https://github.com/<owner>/agentic-rag/' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
+
+## License
+
+[MIT](LICENSE)
