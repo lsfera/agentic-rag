@@ -23,14 +23,21 @@ use crate::store::{IndexMeta, Store, StoreError};
 /// Candidates fetched for a glob post-filter when the store cannot be filtered by path.
 const MAX_CANDIDATES: usize = 256;
 
-#[derive(Debug, thiserror::Error, PartialEq)]
+/// Why a tool call could not be answered. Failures of a backend keep their source.
+#[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     #[error("the index has not been built yet; it is being built or POST /reindex starts it")]
     NotIndexed,
-    #[error("{0}")]
-    Unavailable(String),
     #[error("no chunk with id {0:?} in the current index")]
     NotFound(String),
+    #[error("backends not ready within {0:?}")]
+    NotReady(Duration),
+    #[error(transparent)]
+    Startup(#[from] IndexError),
+    #[error(transparent)]
+    Embed(#[from] EmbedError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -168,14 +175,10 @@ impl Service {
 
     /// Answers from memory only, so it is fast even while indexing.
     pub fn health(&self) -> Health {
-        let detail = self.problems().detail();
-        let detail = match (&detail, self.ready.initialized()) {
-            (Some(d), _) => Some(d.clone()),
-            (None, false) => {
-                Some("starting: embedding model or vector store not reached yet".into())
-            }
-            (None, true) => None,
-        };
+        let detail = self.problems().detail().or_else(|| {
+            (!self.ready.initialized())
+                .then(|| "starting: embedding model or vector store not reached yet".to_owned())
+        });
         let indexed_sha = self
             .meta
             .try_read()
@@ -203,25 +206,16 @@ impl Service {
             .await
             .as_ref()
             .map(|m| m.indexed_sha.clone());
-        match self.job.lock().await.clone() {
-            Job::Idle => ReindexStatus {
-                state: ReindexState::Idle,
-                indexed_sha,
-                job: None,
-                error: None,
-            },
-            Job::Running { job } => ReindexStatus {
-                state: ReindexState::Running,
-                indexed_sha,
-                job: Some(job),
-                error: None,
-            },
-            Job::Failed { job, error } => ReindexStatus {
-                state: ReindexState::Failed,
-                indexed_sha,
-                job: Some(job),
-                error: Some(error),
-            },
+        let (state, job, error) = match self.job.lock().await.clone() {
+            Job::Idle => (ReindexState::Idle, None, None),
+            Job::Running { job } => (ReindexState::Running, Some(job), None),
+            Job::Failed { job, error } => (ReindexState::Failed, Some(job), Some(error)),
+        };
+        ReindexStatus {
+            state,
+            indexed_sha,
+            job,
+            error,
         }
     }
 
@@ -257,53 +251,13 @@ impl Service {
             "{}-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
+                .map_or(0, |d| d.as_millis()),
             self.job_counter.fetch_add(1, Ordering::SeqCst)
         );
         *job = Job::Running { job: id.clone() };
         drop(job);
 
-        let this = Arc::clone(self);
-        let job_id = id.clone();
-        let target = to_sha.clone();
-        tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let result = match this.ensure_ready().await {
-                Ok(()) => this.indexer.reindex(&target).await,
-                Err(e) => Err(e),
-            };
-            this.note(&result);
-            let next = match result {
-                Ok(outcome) => {
-                    let count = this.store.count(outcome.generation).await.unwrap_or(0);
-                    this.chunks.store(count, Ordering::SeqCst);
-                    *this.meta.write().await = Some(outcome.meta.clone());
-                    tracing::info!(
-                        job = job_id,
-                        to_sha = outcome.to_sha,
-                        generation = outcome.generation,
-                        full = outcome.full,
-                        noop = outcome.noop,
-                        files_indexed = outcome.files_indexed,
-                        files_removed = outcome.files_removed,
-                        chunks_written = outcome.chunks_written,
-                        chunks_total = count,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "reindex finished"
-                    );
-                    Job::Idle
-                }
-                Err(e) => {
-                    tracing::error!(job = job_id, error = %e, "reindex failed");
-                    Job::Failed {
-                        job: job_id,
-                        error: e.to_string(),
-                    }
-                }
-            };
-            *this.job.lock().await = next;
-        });
+        tokio::spawn(Arc::clone(self).run_job(id.clone(), to_sha.clone()));
 
         Ok(ReindexAccepted {
             job: id,
@@ -312,17 +266,51 @@ impl Service {
         })
     }
 
+    /// Brings the index to `target` and records how that went.
+    async fn run_job(self: Arc<Self>, job: String, target: String) {
+        let started = std::time::Instant::now();
+        let result = match self.ensure_ready().await {
+            Ok(()) => self.indexer.reindex(&target).await,
+            Err(e) => Err(e),
+        };
+        self.note(&result);
+        let next = match result {
+            Ok(outcome) => {
+                let count = self.store.count(outcome.generation).await.unwrap_or(0);
+                self.chunks.store(count, Ordering::SeqCst);
+                *self.meta.write().await = Some(outcome.meta.clone());
+                tracing::info!(
+                    job,
+                    to_sha = outcome.to_sha,
+                    generation = outcome.generation,
+                    full = outcome.full,
+                    noop = outcome.noop,
+                    files_indexed = outcome.files_indexed,
+                    files_removed = outcome.files_removed,
+                    chunks_written = outcome.chunks_written,
+                    chunks_total = count,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "reindex finished"
+                );
+                Job::Idle
+            }
+            Err(e) => {
+                tracing::error!(job, error = %e, "reindex failed");
+                Job::Failed {
+                    job,
+                    error: e.to_string(),
+                }
+            }
+        };
+        *self.job.lock().await = next;
+    }
+
     /// [`Service::ensure_ready`] for a caller that cannot wait as long as startup does.
     async fn ready_by(&self, deadline: Instant) -> Result<(), ToolError> {
         timeout_at(deadline, self.ensure_ready())
             .await
-            .map_err(|_| {
-                ToolError::Unavailable(format!(
-                    "backends not ready within {:?}",
-                    self.cfg.query_timeout
-                ))
-            })?
-            .map_err(|e| ToolError::Unavailable(e.to_string()))
+            .map_err(|_| ToolError::NotReady(self.cfg.query_timeout))?
+            .map_err(ToolError::from)
     }
 
     pub async fn search(&self, request: SearchRequest) -> Result<SearchCodeOutput, ToolError> {
@@ -357,10 +345,9 @@ impl Service {
             .await
             .unwrap_or(Err(EmbedError::Timeout(self.cfg.query_timeout)));
         self.note_embed(&embedded);
-        let vector = embedded
-            .map_err(|e| ToolError::Unavailable(e.to_string()))?
+        let vector = embedded?
             .pop()
-            .ok_or_else(|| ToolError::Unavailable("embedding backend returned nothing".into()))?;
+            .ok_or(EmbedError::Mismatch { got: 0, want: 1 })?;
 
         let limit = if glob.is_some() && paths.is_none() {
             MAX_CANDIDATES
@@ -372,7 +359,7 @@ impl Service {
             .search(vector, meta.generation, limit, lang, paths)
             .await;
         self.note_store(&hits);
-        let hits = hits.map_err(store_unavailable)?;
+        let hits = hits?;
 
         let results = hits
             .into_iter()
@@ -423,9 +410,7 @@ impl Service {
             .ok_or(ToolError::NotIndexed)?;
         let found = self.store.get(id.clone(), meta.generation).await;
         self.note_store(&found);
-        let chunk = found
-            .map_err(store_unavailable)?
-            .ok_or(ToolError::NotFound(id))?;
+        let chunk = found?.ok_or(ToolError::NotFound(id))?;
         Ok(ChunkOutput {
             id: chunk.id,
             path: chunk.path,
@@ -436,10 +421,6 @@ impl Service {
             indexed_sha: meta.indexed_sha,
         })
     }
-}
-
-fn store_unavailable(e: StoreError) -> ToolError {
-    ToolError::Unavailable(e.to_string())
 }
 
 fn snippet(content: &str) -> String {

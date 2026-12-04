@@ -179,9 +179,10 @@ async fn full_then_incremental_reindex_follows_the_branch() {
             .contains("render_markdown")
     );
     // The old chunk id is gone from the current generation.
-    assert_eq!(
-        h.service.get_chunk(common::chunk_id(hit.id.clone())).await,
-        Err(ToolError::NotFound(hit.id.clone()))
+    let gone = h.service.get_chunk(common::chunk_id(hit.id.clone())).await;
+    assert!(
+        matches!(&gone, Err(ToolError::NotFound(id)) if *id == hit.id),
+        "{gone:?}"
     );
 
     // Garbage collection keeps the visible generation, plus the replaced config and render
@@ -327,10 +328,8 @@ async fn a_second_reindex_while_one_runs_is_a_conflict() {
 #[tokio::test]
 async fn tool_arguments_are_parsed_before_they_reach_the_service() {
     let h = Harness::new(&[]).await;
-    assert_eq!(
-        h.service.search(common::request(query("anything"))).await,
-        Err(ToolError::NotIndexed)
-    );
+    let early = h.service.search(common::request(query("anything"))).await;
+    assert!(matches!(early, Err(ToolError::NotIndexed)), "{early:?}");
     h.repo.seed();
     h.reindex().await;
     for bad in [

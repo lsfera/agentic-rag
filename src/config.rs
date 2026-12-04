@@ -9,7 +9,7 @@ use crate::embed::DEFAULT_EMBED_TIMEOUT;
 /// An agent waiting on a search is better told to fall back to grep than left hanging.
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Debug, thiserror::Error, PartialEq)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("{var}={value:?} is invalid: {reason}")]
     Invalid {
@@ -19,7 +19,7 @@ pub enum ConfigError {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Read-only mount of the target repository (`RAG_REPO_PATH`).
     pub repo_path: PathBuf,
@@ -92,8 +92,7 @@ impl Config {
         let repo_slug = get("RAG_REPO_SLUG").unwrap_or_else(|| {
             repo_path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "repo".into())
+                .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
         });
 
         let listen_raw = get("RAG_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into());

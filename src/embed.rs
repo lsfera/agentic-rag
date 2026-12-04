@@ -13,7 +13,7 @@ use tokio::sync::OnceCell;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, thiserror::Error, PartialEq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum EmbedError {
     #[error("embedding backend unavailable: {0}")]
     Unavailable(String),

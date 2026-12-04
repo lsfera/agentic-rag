@@ -41,7 +41,7 @@ pub struct Hit {
     pub score: f32,
 }
 
-#[derive(Debug, Clone, thiserror::Error, PartialEq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum StoreError {
     #[error("vector store unavailable: {0}")]
     Unavailable(String),

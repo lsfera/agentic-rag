@@ -90,10 +90,9 @@ fn range(field: &str, r: Range) -> Condition {
 
 fn point(generation: u64, chunk: Chunk, vector: Vec<f32>) -> Result<PointStruct, StoreError> {
     let id = point_uuid(&chunk.id, generation).to_string();
-    serde_json::to_value(ChunkPayload::new(chunk, generation))
-        .map_err(corrupt)
-        .and_then(|json| Payload::try_from(json).map_err(corrupt))
-        .map(|payload| PointStruct::new(id, vector, payload))
+    let json = serde_json::to_value(ChunkPayload::new(chunk, generation)).map_err(corrupt)?;
+    let payload = Payload::try_from(json).map_err(corrupt)?;
+    Ok(PointStruct::new(id, vector, payload))
 }
 
 fn corrupt(e: impl std::fmt::Display) -> StoreError {
@@ -420,7 +419,7 @@ impl Store for QdrantStore {
                 )
                 .await
                 .map_err(unavailable)?;
-            Ok(reply.result.map(|r| r.count).unwrap_or(0))
+            Ok(reply.result.map_or(0, |r| r.count))
         })
     }
 }

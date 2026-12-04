@@ -105,7 +105,7 @@ async fn a_search_gives_up_long_before_indexing_would() {
         .await
         .expect("the search hung");
     assert!(
-        matches!(&result, Err(ToolError::Unavailable(m)) if m.contains("did not answer within 1s")),
+        matches!(&result, Err(ToolError::Embed(EmbedError::Timeout(t))) if t.as_secs() == 1),
         "{result:?}"
     );
     assert_eq!(service.health().status, HealthStatus::Degraded);
@@ -132,10 +132,7 @@ async fn a_search_does_not_wait_for_a_silent_backend_to_become_ready() {
     let result = tokio::time::timeout(GUARD, service.search(common::request(query())))
         .await
         .expect("the search hung");
-    assert!(
-        matches!(result, Err(ToolError::Unavailable(_))),
-        "{result:?}"
-    );
+    assert!(matches!(result, Err(ToolError::NotReady(_))), "{result:?}");
 }
 
 fn query() -> SearchCodeInput {
