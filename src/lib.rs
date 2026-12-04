@@ -3,7 +3,7 @@
 //! The sidecar reads the repository through git at a ref (never the working tree), chunks
 //! code with tree-sitter, embeds chunks with an Ollama model through rig, stores them in
 //! Qdrant, and answers `search_code` / `get_chunk` over MCP streamable HTTP. The contract
-//! with its consumer is `factory-context/contract-rag.md`.
+//! with its consumer is `docs/contract-rag.md`.
 
 pub mod chunk;
 pub mod config;

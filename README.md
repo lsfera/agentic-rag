@@ -11,7 +11,7 @@ How it works:
   Python, Go and C#. Markdown is limited to `docs/` and the root agent files.
 - **Embedding:** chunks are embedded with an Ollama model through rig (`bge-m3` by default).
 - **Storage:** vectors live in Qdrant.
-- **Wire contract:** [`factory-context/contract-rag.md`](../factory-context/contract-rag.md)
+- **Wire contract:** [`docs/contract-rag.md`](docs/contract-rag.md)
   (contract_version 1). It is pinned by [`tests/contract.rs`](tests/contract.rs).
 
 ## Run it

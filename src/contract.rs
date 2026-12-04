@@ -1,4 +1,4 @@
-//! Wire types of `factory-context/contract-rag.md` (contract_version 1).
+//! Wire types of `docs/contract-rag.md` (contract_version 1).
 //!
 //! Everything a consumer can observe over HTTP or MCP is defined here, so the
 //! golden tests in `tests/contract.rs` pin the contract in one place.

@@ -1,4 +1,4 @@
-//! Runtime configuration, read from the environment (see contract-rag.md).
+//! Runtime configuration, read from the environment (see docs/contract-rag.md).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

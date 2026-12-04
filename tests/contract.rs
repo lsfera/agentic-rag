@@ -1,4 +1,4 @@
-//! Golden tests pinning the wire format of `factory-context/contract-rag.md` (version 1).
+//! Golden tests pinning the wire format of `docs/contract-rag.md` (version 1).
 //! A failure here means a consumer-visible change: bump the contract or revert.
 
 use agentic_rag::contract::*;
