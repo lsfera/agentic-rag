@@ -4,6 +4,7 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use agentic_rag::chunk::Chunk;
 use agentic_rag::contract::{HealthStatus, Lang, ReindexState, SearchCodeInput};
@@ -391,7 +392,7 @@ async fn tool_arguments_are_validated() {
 async fn searches_during_garbage_collection_still_see_the_previous_index() {
     let repo = TestRepo::new();
     let sha1 = repo.seed();
-    let store = Arc::new(PausingGc::default());
+    let store = Arc::new(TestStore::default());
     let service = agentic_rag::build_service(
         &common::config(repo.path(), &[]),
         TestEmbedder::new(),
@@ -445,16 +446,72 @@ async fn searches_during_garbage_collection_still_see_the_previous_index() {
     assert_eq!(store.inner.point_count() as u64, service.health().chunks);
 }
 
-/// A [`MemoryStore`] that can stop right after `gc` until told to continue.
+#[tokio::test]
+async fn a_missing_base_ref_is_degraded_until_it_appears() {
+    let h = Harness::new(&[("RAG_BASE_REF", "origin/main")]).await;
+    let sha = h.repo.seed();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let startup = tokio::spawn(agentic_rag::startup(
+        Arc::clone(&h.service),
+        true,
+        shutdown.clone(),
+    ));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let health = h.service.health();
+    assert_eq!(health.status, HealthStatus::Degraded, "{health:?}");
+    assert!(health.detail.unwrap().contains("origin/main"));
+
+    // A bad ref from a caller is the caller's problem; a fetched base ref heals.
+    h.repo
+        .git(&["update-ref", "refs/remotes/origin/main", &sha]);
+    tokio::time::timeout(Duration::from_secs(10), startup)
+        .await
+        .expect("startup retries the initial reindex")
+        .unwrap();
+    common::wait_finished(&h.service).await;
+    assert!(h.service.start_reindex(Some("nope".into())).await.is_err());
+    let health = h.service.health();
+    assert_eq!(health.status, HealthStatus::Ok, "{health:?}");
+    assert_eq!(health.indexed_sha, Some(sha));
+}
+
+#[tokio::test]
+async fn a_store_outage_degrades_health_until_a_search_succeeds() {
+    let repo = TestRepo::new();
+    repo.seed();
+    let store = Arc::new(TestStore::default());
+    let service = agentic_rag::build_service(
+        &common::config(repo.path(), &[]),
+        TestEmbedder::new(),
+        Arc::clone(&store) as Arc<dyn Store>,
+    )
+    .unwrap();
+    service.start_reindex(None).await.unwrap();
+    common::wait_finished(&service).await;
+
+    store.fail_search.store(true, Ordering::SeqCst);
+    assert!(service.search(query("parse config")).await.is_err());
+    let health = service.health();
+    assert_eq!(health.status, HealthStatus::Degraded, "{health:?}");
+    assert!(health.detail.unwrap().contains("injected outage"));
+
+    store.fail_search.store(false, Ordering::SeqCst);
+    service.search(query("parse config")).await.unwrap();
+    assert_eq!(service.health().status, HealthStatus::Ok);
+}
+
+/// A [`MemoryStore`] that can stop right after `gc` until told to continue, or fail searches.
 #[derive(Default)]
-struct PausingGc {
+struct TestStore {
     inner: MemoryStore,
     pause: AtomicBool,
     collected: Notify,
     resume: Notify,
+    fail_search: AtomicBool,
 }
 
-impl Store for PausingGc {
+impl Store for TestStore {
     fn ensure(&self, collection: &str, dims: usize) -> BoxFut<'_, Result<(), StoreError>> {
         self.inner.ensure(collection, dims)
     }
@@ -500,6 +557,9 @@ impl Store for PausingGc {
         limit: usize,
         lang: Option<Lang>,
     ) -> BoxFut<'_, Result<Vec<Hit>, StoreError>> {
+        if self.fail_search.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(StoreError::Unavailable("injected outage".into())) });
+        }
         self.inner.search(vector, generation, limit, lang)
     }
     fn get(&self, id: String, generation: u64) -> BoxFut<'_, Result<Option<Chunk>, StoreError>> {

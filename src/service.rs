@@ -51,6 +51,25 @@ enum Job {
     Failed { job: String, error: String },
 }
 
+/// Why `/health` reports `degraded`. Kept per cause, so that one backend answering does not
+/// hide that another one is still broken.
+#[derive(Default)]
+struct Problems {
+    embed: Option<String>,
+    store: Option<String>,
+    base_ref: Option<String>,
+}
+
+impl Problems {
+    fn detail(&self) -> Option<String> {
+        let all: Vec<&str> = [&self.embed, &self.store, &self.base_ref]
+            .into_iter()
+            .filter_map(|p| p.as_deref())
+            .collect();
+        (!all.is_empty()).then(|| all.join("; "))
+    }
+}
+
 pub struct ServiceConfig {
     pub repo_slug: String,
     pub base_ref: String,
@@ -66,7 +85,7 @@ pub struct Service {
     meta: RwLock<Option<IndexMeta>>,
     chunks: AtomicU64,
     job: Mutex<Job>,
-    degraded: std::sync::Mutex<Option<String>>,
+    problems: std::sync::Mutex<Problems>,
     job_counter: AtomicU64,
 }
 
@@ -88,7 +107,7 @@ impl Service {
             meta: RwLock::new(None),
             chunks: AtomicU64::new(0),
             job: Mutex::new(Job::Idle),
-            degraded: std::sync::Mutex::new(None),
+            problems: Default::default(),
             job_counter: AtomicU64::new(0),
         })
     }
@@ -96,6 +115,10 @@ impl Service {
     /// Learns the embedding width, creates the collection and loads the committed index.
     /// Safe to call repeatedly; only the first success does the work.
     pub async fn ensure_ready(&self) -> Result<(), IndexError> {
+        if self.ready.initialized() {
+            // Nothing was contacted, so this says nothing about the backends' health.
+            return Ok(());
+        }
         let result = self
             .ready
             .get_or_try_init(|| async {
@@ -117,31 +140,34 @@ impl Service {
         result
     }
 
+    fn problems(&self) -> std::sync::MutexGuard<'_, Problems> {
+        self.problems.lock().unwrap()
+    }
+
     fn note<T>(&self, result: &Result<T, IndexError>) {
-        let mut degraded = self.degraded.lock().unwrap();
+        let mut problems = self.problems();
         match result {
-            Ok(_) => *degraded = None,
-            Err(IndexError::Embed(e)) => *degraded = Some(e.to_string()),
-            Err(IndexError::Store(e)) => *degraded = Some(e.to_string()),
+            Ok(_) => {
+                problems.embed = None;
+                problems.store = None;
+            }
+            Err(IndexError::Embed(e)) => problems.embed = Some(e.to_string()),
+            Err(IndexError::Store(e)) => problems.store = Some(e.to_string()),
             Err(IndexError::Git(_)) => {}
         }
     }
 
-    fn note_embed(&self, result: &Result<Vec<Vec<f32>>, EmbedError>) {
-        let mut degraded = self.degraded.lock().unwrap();
-        match result {
-            Ok(_) => {
-                if self.ready.initialized() {
-                    *degraded = None;
-                }
-            }
-            Err(e) => *degraded = Some(e.to_string()),
-        }
+    fn note_embed<T>(&self, result: &Result<T, EmbedError>) {
+        self.problems().embed = result.as_ref().err().map(ToString::to_string);
+    }
+
+    fn note_store<T>(&self, result: &Result<T, StoreError>) {
+        self.problems().store = result.as_ref().err().map(ToString::to_string);
     }
 
     /// Answers from memory only, so it is fast even while indexing.
     pub fn health(&self) -> Health {
-        let detail = self.degraded.lock().unwrap().clone();
+        let detail = self.problems().detail();
         let detail = match (&detail, self.ready.initialized()) {
             (Some(d), _) => Some(d.clone()),
             (None, false) => {
@@ -208,7 +234,15 @@ impl Service {
         if let Job::Running { job } = &*job {
             return Err(ReindexError::Conflict { job: job.clone() });
         }
-        let to_sha = self.repo.resolve(&git_ref).await.map_err(|e| match e {
+        let resolved = self.repo.resolve(&git_ref).await;
+        if git_ref == self.cfg.base_ref {
+            // Only the configured ref reflects on this instance; a caller's typo does not.
+            self.problems().base_ref = resolved
+                .as_ref()
+                .err()
+                .map(|e| format!("base ref {git_ref:?} cannot be resolved: {e}"));
+        }
+        let to_sha = resolved.map_err(|e| match e {
             GitError::InvalidRef(_) => ReindexError::InvalidRef(e),
             other => ReindexError::Git(other),
         })?;
@@ -321,8 +355,9 @@ impl Service {
         let hits = self
             .store
             .search(vector, meta.generation, limit, input.lang)
-            .await
-            .map_err(store_unavailable)?;
+            .await;
+        self.note_store(&hits);
+        let hits = hits.map_err(store_unavailable)?;
 
         let results = hits
             .into_iter()
@@ -361,10 +396,9 @@ impl Service {
             .await
             .clone()
             .ok_or(ToolError::NotIndexed)?;
-        let chunk = self
-            .store
-            .get(id.clone(), meta.generation)
-            .await
+        let found = self.store.get(id.clone(), meta.generation).await;
+        self.note_store(&found);
+        let chunk = found
             .map_err(store_unavailable)?
             .ok_or(ToolError::NotFound(id))?;
         Ok(ChunkOutput {

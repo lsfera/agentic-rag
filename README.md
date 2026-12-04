@@ -32,7 +32,8 @@ RAG_EMBED_URL=http://localhost:11434 RAG_LISTEN=127.0.0.1:8080 cargo run --relea
 ```
 
 The server starts immediately. `/health` reports `degraded` until it reaches Ollama and
-Qdrant (it retries with backoff), and then it builds the index of `RAG_BASE_REF`.
+Qdrant (it retries with backoff), and then it builds the index of `RAG_BASE_REF`. While that
+ref cannot be resolved it keeps retrying and stays `degraded`.
 
 ## Configuration
 
