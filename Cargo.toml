@@ -1,0 +1,56 @@
+[package]
+name = "agentic-rag"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Per-repository code RAG served over MCP (rig + Qdrant) for the agentic-dev software factory"
+license = "MIT"
+publish = false
+
+[lib]
+name = "agentic_rag"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentic-rag"
+path = "src/main.rs"
+
+[dependencies]
+# Embeddings (Ollama) through rig.
+rig-core = { version = "=0.47.1", features = ["reqwest"] }
+# Vector storage. rig-qdrant is not used for writes: it assigns random point ids and has
+# no delete API, which rules out incremental, generation-tagged indexing.
+qdrant-client = "1.20"
+rmcp = { version = "3.12", features = ["server", "macros", "schemars", "transport-streamable-http-server"] }
+axum = "0.8.9"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1.2.3"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+text-splitter = { version = "0.33", features = ["code", "markdown"] }
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-c-sharp = "0.24"
+tree-sitter-language = "0.1"
+globset = "0.4.22"
+sha2 = "0.11.3"
+hex = "0.4.3"
+uuid = "1"
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.13", features = ["json"] }
+rmcp = { version = "3.12", features = ["client", "transport-streamable-http-client-reqwest"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

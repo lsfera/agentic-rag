@@ -1,0 +1,374 @@
+//! End-to-end indexing behaviour against a real git repository, with the in-memory store.
+
+mod common;
+
+use agentic_rag::contract::{HealthStatus, Lang, ReindexState, SearchCodeInput};
+use agentic_rag::service::{ReindexError, ToolError};
+use agentic_rag::store::{IndexMeta, Store};
+use common::Harness;
+
+fn query(q: &str) -> SearchCodeInput {
+    SearchCodeInput {
+        query: q.into(),
+        k: None,
+        path_glob: None,
+        lang: None,
+    }
+}
+
+async fn top_paths(h: &Harness, input: SearchCodeInput) -> Vec<String> {
+    h.service
+        .search(input)
+        .await
+        .unwrap()
+        .results
+        .into_iter()
+        .map(|r| r.path)
+        .collect()
+}
+
+#[tokio::test]
+async fn full_then_incremental_reindex_follows_the_branch() {
+    let h = Harness::new(&[]).await;
+    let sha1 = h.repo.seed();
+
+    let accepted = h.service.start_reindex(None).await.unwrap();
+    assert_eq!(accepted.from_sha, None);
+    assert_eq!(accepted.to_sha, sha1);
+    let status = common::wait_finished(&h.service).await;
+    assert_eq!(status.state, ReindexState::Idle, "{status:?}");
+    assert_eq!(status.indexed_sha.as_deref(), Some(sha1.as_str()));
+
+    let health = h.service.health();
+    assert_eq!(health.status, HealthStatus::Ok, "{health:?}");
+    assert_eq!(health.indexed_sha.as_deref(), Some(sha1.as_str()));
+    assert_eq!(health.collection.as_deref(), Some("test_repo__hash__64"));
+    assert!(health.chunks >= 5, "{health:?}");
+
+    // Scope: lockfiles, binaries and markdown outside docs/ are never indexed.
+    let out = h
+        .service
+        .search(SearchCodeInput {
+            k: Some(32),
+            ..query("parse config")
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.indexed_sha, sha1);
+    assert_eq!(out.results[0].path, "src/config.rs");
+    assert_eq!(
+        out.results[0].symbol.as_deref(),
+        Some("pub fn parse_config(path: &str) -> Config")
+    );
+    let indexed: std::collections::HashSet<_> =
+        out.results.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        indexed,
+        [
+            "src/config.rs",
+            "src/render.rs",
+            "web/users.ts",
+            "docs/adr/0001-use-qdrant.md",
+            "README.md"
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    // Filters.
+    let md = h
+        .service
+        .search(SearchCodeInput {
+            lang: Some(Lang::Markdown),
+            ..query("vector storage")
+        })
+        .await
+        .unwrap();
+    assert!(!md.results.is_empty() && md.results.iter().all(|r| r.lang == Lang::Markdown));
+    assert_eq!(md.results[0].path, "docs/adr/0001-use-qdrant.md");
+    let globbed = top_paths(
+        &h,
+        SearchCodeInput {
+            path_glob: Some("src/**".into()),
+            ..query("fetch users")
+        },
+    )
+    .await;
+    assert!(
+        !globbed.is_empty() && globbed.iter().all(|p| p.starts_with("src/")),
+        "{globbed:?}"
+    );
+    let ts = top_paths(
+        &h,
+        SearchCodeInput {
+            path_glob: Some("*.ts".into()),
+            ..query("anything")
+        },
+    )
+    .await;
+    assert_eq!(ts, ["web/users.ts"]);
+
+    // get_chunk returns the full text of a hit.
+    let hit = &out.results[0];
+    let chunk = h.service.get_chunk(hit.id.clone()).await.unwrap();
+    assert_eq!(
+        (chunk.path.as_str(), chunk.start_line),
+        ("src/config.rs", hit.start_line)
+    );
+    assert!(chunk.content.contains("Config::from_toml"));
+
+    // Change one file, delete one, add one.
+    let embedded_before = h.embedder.texts_embedded();
+    let chunks_before = h.service.health().chunks;
+    h.repo
+        .write("src/render.rs", "/// Renders a Markdown page.\npub fn render_markdown(page: &Page) -> String {\n    markdown::to_html(&page.body)\n}\n")
+        .remove("src/config.rs")
+        .write("src/auth.rs", "/// Verifies a bearer token and returns the authenticated user.\npub fn authenticate_user(token: &str) -> Option<User> {\n    verify_token(token)\n}\n");
+    let sha2 = h.repo.commit("change");
+
+    let accepted = h.service.start_reindex(None).await.unwrap();
+    assert_eq!(accepted.from_sha.as_deref(), Some(sha1.as_str()));
+    assert_eq!(
+        common::wait_finished(&h.service)
+            .await
+            .indexed_sha
+            .as_deref(),
+        Some(sha2.as_str())
+    );
+
+    // Only the two changed files were embedded again.
+    let reembedded = h.embedder.texts_embedded() - embedded_before;
+    assert!(
+        reembedded >= 2 && (reembedded as u64) < chunks_before,
+        "{reembedded} of {chunks_before}"
+    );
+
+    let after = h
+        .service
+        .search(SearchCodeInput {
+            k: Some(32),
+            ..query("authenticate user token")
+        })
+        .await
+        .unwrap();
+    assert_eq!(after.indexed_sha, sha2);
+    assert_eq!(after.results[0].path, "src/auth.rs");
+    assert!(
+        after.results.iter().all(|r| r.path != "src/config.rs"),
+        "deleted file still indexed"
+    );
+    assert!(
+        h.service
+            .search(query("render markdown page"))
+            .await
+            .unwrap()
+            .results[0]
+            .snippet
+            .contains("render_markdown")
+    );
+    // The old chunk id is gone from the current generation.
+    assert_eq!(
+        h.service.get_chunk(hit.id.clone()).await,
+        Err(ToolError::NotFound(hit.id.clone()))
+    );
+
+    // Garbage collection leaves exactly the visible generation behind.
+    let meta = h.store.load_meta().await.unwrap().unwrap();
+    assert_eq!(meta.generation, 2);
+    assert_eq!(
+        h.store.point_count() as u64,
+        h.store.count(2).await.unwrap()
+    );
+    assert_eq!(h.service.health().chunks, h.store.count(2).await.unwrap());
+
+    // Reindexing the same commit is a no-op.
+    let embedded = h.embedder.texts_embedded();
+    let again = h.service.start_reindex(None).await.unwrap();
+    assert_eq!(again.from_sha.as_deref(), Some(sha2.as_str()));
+    common::wait_finished(&h.service).await;
+    assert_eq!(h.embedder.texts_embedded(), embedded);
+    assert_eq!(h.store.load_meta().await.unwrap().unwrap().generation, 2);
+}
+
+#[tokio::test]
+async fn a_failed_reindex_keeps_serving_the_previous_index_and_is_rolled_back() {
+    let h = Harness::new(&[("RAG_EMBED_BATCH", "1")]).await;
+    let sha1 = h.repo.seed();
+    h.reindex().await;
+    let committed_points = h.store.point_count();
+
+    for i in 0..5 {
+        h.repo.write(
+            &format!("src/extra{i}.rs"),
+            format!("pub fn extra_{i}() -> u32 {{ {i} }}\n"),
+        );
+    }
+    h.repo
+        .write("src/render.rs", "pub fn render_nothing() {}\n");
+    let sha2 = h.repo.commit("more");
+
+    // The second embedding call of the reindex fails after one batch was written.
+    h.embedder.fail_after(1);
+    h.service.start_reindex(None).await.unwrap();
+    let status = common::wait_finished(&h.service).await;
+    assert_eq!(status.state, ReindexState::Failed);
+    assert!(status.error.unwrap().contains("injected failure"));
+    assert_eq!(status.indexed_sha.as_deref(), Some(sha1.as_str()));
+    assert_eq!(h.service.health().status, HealthStatus::Degraded);
+    assert!(
+        h.store.point_count() > committed_points,
+        "the failed run left partial writes"
+    );
+
+    // Readers still see generation 1, unaffected by the partial generation 2.
+    h.embedder.heal();
+    let out = h.service.search(query("render template")).await.unwrap();
+    assert_eq!(out.indexed_sha, sha1);
+    assert_eq!(out.results[0].path, "src/render.rs");
+    assert!(out.results.iter().all(|r| !r.path.starts_with("src/extra")));
+    assert_eq!(
+        h.service.health().status,
+        HealthStatus::Ok,
+        "a successful call clears degraded"
+    );
+
+    // The next run rolls the partial generation back and completes.
+    let status = h.reindex().await;
+    assert_eq!(status.state, ReindexState::Idle);
+    assert_eq!(status.indexed_sha.as_deref(), Some(sha2.as_str()));
+    let meta = h.store.load_meta().await.unwrap().unwrap();
+    assert_eq!(meta.generation, 2);
+    assert_eq!(
+        h.store.point_count() as u64,
+        h.store.count(2).await.unwrap()
+    );
+    let extras = top_paths(
+        &h,
+        SearchCodeInput {
+            path_glob: Some("src/extra*.rs".into()),
+            k: Some(32),
+            ..query("extra")
+        },
+    )
+    .await;
+    assert_eq!(extras.len(), 5, "{extras:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_previous_commit_triggers_a_full_rebuild() {
+    let h = Harness::new(&[]).await;
+    h.repo.seed();
+    h.reindex().await;
+    let total = h.service.health().chunks as usize;
+
+    // As after a force-push: the indexed commit no longer exists.
+    let mut meta = h.store.load_meta().await.unwrap().unwrap();
+    meta.indexed_sha = "0123456789abcdef0123456789abcdef01234567".into();
+    h.store.save_meta(IndexMeta { ..meta }).await.unwrap();
+    h.repo.write("src/new.rs", "pub fn brand_new() {}\n");
+    h.repo.commit("after force push");
+
+    let before = h.embedder.texts_embedded();
+    let status = h.reindex().await;
+    assert_eq!(status.state, ReindexState::Idle, "{status:?}");
+    assert!(
+        h.embedder.texts_embedded() - before > total,
+        "everything was re-embedded"
+    );
+    assert_eq!(h.store.point_count() as u64, h.service.health().chunks);
+}
+
+#[tokio::test]
+async fn refs_are_validated_before_any_work() {
+    let h = Harness::new(&[]).await;
+    h.repo.seed();
+    for bad in [
+        "--upload-pack=touch /tmp/x",
+        "no-such-branch",
+        "main\nother",
+        "",
+    ] {
+        let err = h.service.start_reindex(Some(bad.into())).await.unwrap_err();
+        assert!(
+            matches!(err, ReindexError::InvalidRef(_)),
+            "{bad:?}: {err:?}"
+        );
+    }
+    assert_eq!(h.service.status().await.state, ReindexState::Idle);
+    let sha = h.repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let accepted = h.service.start_reindex(Some(sha.clone())).await.unwrap();
+    assert_eq!(accepted.to_sha, sha);
+    common::wait_finished(&h.service).await;
+}
+
+#[tokio::test]
+async fn a_second_reindex_while_one_runs_is_a_conflict() {
+    let h = Harness::new(&[]).await;
+    h.repo.seed();
+    h.embedder.set_gate(false);
+    let first = h.service.start_reindex(None).await.unwrap();
+    match h.service.start_reindex(None).await {
+        Err(ReindexError::Conflict { job }) => assert_eq!(job, first.job),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    let status = h.service.status().await;
+    assert_eq!(
+        (status.state, status.job.as_deref()),
+        (ReindexState::Running, Some(first.job.as_str()))
+    );
+    h.embedder.set_gate(true);
+    assert_eq!(
+        common::wait_finished(&h.service).await.state,
+        ReindexState::Idle
+    );
+    h.service.start_reindex(None).await.unwrap();
+    common::wait_finished(&h.service).await;
+}
+
+#[tokio::test]
+async fn tool_arguments_are_validated() {
+    let h = Harness::new(&[]).await;
+    assert_eq!(
+        h.service.search(query("anything")).await,
+        Err(ToolError::NotIndexed)
+    );
+    h.repo.seed();
+    h.reindex().await;
+    for bad in [
+        query("   "),
+        query(&"x".repeat(2001)),
+        SearchCodeInput {
+            k: Some(0),
+            ..query("q")
+        },
+        SearchCodeInput {
+            k: Some(33),
+            ..query("q")
+        },
+        SearchCodeInput {
+            path_glob: Some("src/[".into()),
+            ..query("q")
+        },
+    ] {
+        assert!(matches!(
+            h.service.search(bad).await,
+            Err(ToolError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        h.service.get_chunk(" ".into()).await,
+        Err(ToolError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        h.service
+            .search(SearchCodeInput {
+                k: Some(1),
+                ..query("q")
+            })
+            .await
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+}
