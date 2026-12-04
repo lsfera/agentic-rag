@@ -40,7 +40,7 @@ ref cannot be resolved it keeps retrying and stays `degraded`.
 | Variable | Default | Meaning |
 |---|---|---|
 | `RAG_REPO_PATH` | `/repo` | Repository to index. A read-only mount is enough. |
-| `RAG_BASE_REF` | `origin/main` | Ref indexed by default and by an empty `POST /reindex`. |
+| `RAG_BASE_REF` | `origin/main` | The one ref that is indexed. |
 | `RAG_EMBED_URL` | `http://host.docker.internal:11434` | Ollama base URL. |
 | `RAG_EMBED_MODEL` | `bge-m3` | Ollama embedding model. It is part of the collection name. |
 | `RAG_EMBED_DIMS` | known per model, else probed | Embedding width. |
@@ -63,7 +63,7 @@ next to the old one.
 | | |
 |---|---|
 | `GET /health` | Status, `indexed_sha`, chunk count, and a `detail` field when degraded. Served from memory. |
-| `POST /reindex` | Optional body `{"ref": "..."}`. Replies `202` with the job, `409` while a job runs, `400` for a bad ref. |
+| `POST /reindex` | Reindexes `RAG_BASE_REF`; the body is empty or names that ref. Replies `202` with the job, `409` while a job runs, `400` for any other ref or an unresolvable one. |
 | `GET /reindex/status` | `idle`, `running` or `failed`, with the error. |
 | `/mcp` | MCP streamable HTTP (stateless, JSON responses) with tools `search_code(query, k?, path_glob?, lang?)` and `get_chunk(id)`. Failures come back as tool results with `isError: true`, so the model can read them. |
 

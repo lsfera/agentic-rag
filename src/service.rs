@@ -38,6 +38,8 @@ pub enum ToolError {
 pub enum ReindexError {
     #[error("a reindex is already running")]
     Conflict { job: String },
+    #[error("only the base ref {base:?} can be indexed, not {requested:?}")]
+    NotBaseRef { requested: String, base: String },
     #[error(transparent)]
     InvalidRef(GitError),
     #[error("git failed: {0}")]
@@ -224,24 +226,28 @@ impl Service {
         }
     }
 
-    /// Starts a reindex of `git_ref` (default: the base ref) in the background.
+    /// Starts a reindex of the base ref in the background. A caller may name that ref but no
+    /// other: the index is shared, and `/reindex` is reachable by every agent.
     pub async fn start_reindex(
         self: &Arc<Self>,
         git_ref: Option<String>,
     ) -> Result<ReindexAccepted, ReindexError> {
-        let git_ref = git_ref.unwrap_or_else(|| self.cfg.base_ref.clone());
+        let base = &self.cfg.base_ref;
+        if let Some(requested) = git_ref.filter(|r| r != base) {
+            return Err(ReindexError::NotBaseRef {
+                requested,
+                base: base.clone(),
+            });
+        }
         let mut job = self.job.lock().await;
         if let Job::Running { job } = &*job {
             return Err(ReindexError::Conflict { job: job.clone() });
         }
-        let resolved = self.repo.resolve(&git_ref).await;
-        if git_ref == self.cfg.base_ref {
-            // Only the configured ref reflects on this instance; a caller's typo does not.
-            self.problems().base_ref = resolved
-                .as_ref()
-                .err()
-                .map(|e| format!("base ref {git_ref:?} cannot be resolved: {e}"));
-        }
+        let resolved = self.repo.resolve(base).await;
+        self.problems().base_ref = resolved
+            .as_ref()
+            .err()
+            .map(|e| format!("base ref {base:?} cannot be resolved: {e}"));
         let to_sha = resolved.map_err(|e| match e {
             GitError::InvalidRef(_) => ReindexError::InvalidRef(e),
             other => ReindexError::Git(other),

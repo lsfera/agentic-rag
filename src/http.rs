@@ -83,7 +83,9 @@ async fn reindex(State(service): State<Arc<Service>>, body: Bytes) -> Response {
             }),
         )
             .into_response(),
-        Err(e @ ReindexError::InvalidRef(_)) => error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e @ (ReindexError::NotBaseRef { .. } | ReindexError::InvalidRef(_))) => {
+            error(StatusCode::BAD_REQUEST, e.to_string())
+        }
         Err(e @ ReindexError::Git(_)) => {
             tracing::error!(error = %e, "could not start reindex");
             error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())

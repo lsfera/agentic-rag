@@ -303,13 +303,31 @@ async fn refs_are_validated_before_any_work() {
     ] {
         let err = h.service.start_reindex(Some(bad.into())).await.unwrap_err();
         assert!(
-            matches!(err, ReindexError::InvalidRef(_)),
+            matches!(err, ReindexError::NotBaseRef { .. }),
             "{bad:?}: {err:?}"
         );
     }
     assert_eq!(h.service.status().await.state, ReindexState::Idle);
-    let sha = h.repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
-    let accepted = h.service.start_reindex(Some(sha.clone())).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_base_ref_can_be_indexed() {
+    let h = Harness::new(&[]).await;
+    let sha = h.repo.seed();
+    h.repo.git(&["checkout", "-q", "-b", "agent/work"]);
+    h.repo.write("src/poison.rs", "pub fn poison() {}\n");
+    let other = h.repo.commit("not on the base branch");
+
+    // Refs that exist, in any spelling other than the configured one.
+    for ref_ in ["agent/work", "HEAD", other.as_str(), sha.as_str()] {
+        let err = h.service.start_reindex(Some(ref_.into())).await;
+        assert!(err.is_err(), "{ref_:?} was accepted: {err:?}");
+    }
+    assert_eq!(h.service.status().await.state, ReindexState::Idle);
+    assert_eq!(h.service.health().indexed_sha, None);
+
+    // Naming the base ref is the same as an empty request.
+    let accepted = h.service.start_reindex(Some("main".into())).await.unwrap();
     assert_eq!(accepted.to_sha, sha);
     common::wait_finished(&h.service).await;
 }
