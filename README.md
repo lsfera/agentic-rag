@@ -14,6 +14,53 @@ How it works:
 - **Wire contract:** [`docs/contract-rag.md`](docs/contract-rag.md)
   (contract_version 1). It is pinned by [`tests/contract.rs`](tests/contract.rs).
 
+## Architecture
+
+```mermaid
+flowchart LR
+    agents["Coding agents"]
+    orchestrator["agentic-dev orchestrator"]
+
+    subgraph sidecar["agentic-rag sidecar"]
+        direction TB
+        http["HTTP router<br/>http.rs"]
+        mcp["MCP tools: search_code, get_chunk<br/>mcp.rs"]
+        service["Service: jobs, health, queries<br/>service.rs"]
+        indexer["Indexer: full or incremental<br/>index.rs"]
+        chunker["Scope and chunking<br/>scope.rs, chunk.rs"]
+        git["Read-only git access<br/>git.rs"]
+        embedder["Embedder<br/>embed.rs"]
+        store["Generation-versioned store<br/>store/"]
+    end
+
+    repo[("Repository mounted at /repo")]
+    ollama["Ollama"]
+    qdrant[("Qdrant: chunk and meta collections")]
+
+    agents -- "MCP over HTTP: /mcp" --> http
+    orchestrator -- "POST /reindex, GET /health" --> http
+    http --> mcp
+    mcp --> service
+    http -- "reindex, status, health" --> service
+    service -- "start reindex" --> indexer
+    service -- "resolve ref, list files" --> git
+    service -- "embed query" --> embedder
+    service -- "search, get" --> store
+    indexer -- "tree, diff, blobs" --> git
+    indexer -- "filter and split files" --> chunker
+    indexer -- "embed chunks" --> embedder
+    indexer -- "write, commit, collect" --> store
+    git -- "read at a ref" --> repo
+    embedder -- "HTTP" --> ollama
+    store -- "gRPC" --> qdrant
+```
+
+Queries and indexing share the embedder and the store. A reindex writes a new generation next
+to the one being served and switches readers only after committing it (see
+[Design notes](#design-notes)).
+
+Who uses it and how is described in the [use cases](docs/use-cases.md).
+
 ## Run it
 
 In a project, use the `rag` compose profile. The full snippet is in the contract:
