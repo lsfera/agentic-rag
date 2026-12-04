@@ -40,6 +40,7 @@ enum Grammar {
 }
 
 pub struct Chunker {
+    sizes: (usize, usize),
     code: HashMap<Grammar, CodeSplitter<text_splitter::Characters>>,
     markdown: MarkdownSplitter<text_splitter::Characters>,
     text: TextSplitter<text_splitter::Characters>,
@@ -76,10 +77,16 @@ impl Chunker {
             code.insert(grammar, splitter);
         }
         Ok(Self {
+            sizes: (min_chars, max_chars),
             code,
             markdown: MarkdownSplitter::new(config()),
             text: TextSplitter::new(config()),
         })
+    }
+
+    /// The configured `(min_chars, max_chars)`.
+    pub fn sizes(&self) -> (usize, usize) {
+        self.sizes
     }
 
     /// Splits `text` (the content of `path`) into chunks with 1-based inclusive line ranges.

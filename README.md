@@ -84,7 +84,8 @@ The image runs `agentic-rag healthcheck` as its Docker `HEALTHCHECK`, because it
   - A crashed or failed run is rolled back at the start of the next one
     (`Store::rollback_above`).
 - **Incremental:** `git diff --name-only <indexed_sha> <new_sha>` limits the work to changed
-  files. If the old commit is gone (force-push, shallow fetch), it rebuilds everything.
+  files. If the old commit is gone (force-push, shallow fetch), it rebuilds everything. So
+  does a change of the chunk sizes, `RAG_MAX_FILE_BYTES` or the index format of a new version.
 - **Path filters:** `path_glob` is resolved against the files of the indexed commit and
   applied inside the store, so low-ranking matches are not lost.
 - **Point ids** are derived from (chunk id, generation). A chunk re-added later therefore

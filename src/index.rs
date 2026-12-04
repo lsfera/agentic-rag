@@ -10,6 +10,10 @@ use crate::git::{GitError, GitRepo, TreeEntry};
 use crate::scope;
 use crate::store::{IndexMeta, Store, StoreError};
 
+/// Bump when chunking, symbol detection, index scope or the embedded text changes, so that
+/// existing indexes are rebuilt.
+const INDEX_FORMAT: u32 = 1;
+
 /// Files read from git per `cat-file` batch.
 const FILES_PER_BATCH: usize = 64;
 
@@ -77,7 +81,10 @@ impl Indexer {
         self.store.rollback_above(committed).await?;
 
         let from_sha = meta.as_ref().map(|m| m.indexed_sha.clone());
-        if let Some(m) = meta.as_ref().filter(|m| m.indexed_sha == to_sha) {
+        let settings = self.settings();
+        // An index built differently cannot be updated in place.
+        let reusable = meta.as_ref().filter(|m| m.settings == settings);
+        if let Some(m) = reusable.filter(|m| m.indexed_sha == to_sha) {
             return Ok(IndexOutcome {
                 from_sha,
                 to_sha: to_sha.to_owned(),
@@ -100,9 +107,9 @@ impl Indexer {
             .map(|e| (e.path.clone(), e))
             .collect();
 
-        // Incremental when the old commit is still known; otherwise (first run, force-push,
-        // shallow clone) rebuild everything.
-        let changed: Option<Vec<String>> = match &from_sha {
+        // Incremental when the old index is reusable and its commit still known; otherwise
+        // (first run, new settings, force-push, shallow clone) rebuild everything.
+        let changed: Option<Vec<String>> = match reusable.map(|m| &m.indexed_sha) {
             Some(from) => match self.repo.diff_paths(from, to_sha).await {
                 Ok(paths) => Some(paths),
                 Err(e) => {
@@ -178,6 +185,7 @@ impl Indexer {
             embed_model: self.embedder.model().to_owned(),
             dims,
             contract_version: CONTRACT_VERSION,
+            settings,
         };
         self.store.save_meta(new_meta.clone()).await?;
         // Collect only what the *previous* generation no longer sees. The service switches
@@ -199,6 +207,14 @@ impl Indexer {
             chunks_written,
             meta: new_meta,
         })
+    }
+
+    fn settings(&self) -> String {
+        let (min, max) = self.chunker.sizes();
+        format!(
+            "format={INDEX_FORMAT} chunk={min}..{max} max_file_bytes={}",
+            self.max_file_bytes
+        )
     }
 
     async fn write(&self, generation: u64, chunks: Vec<Chunk>) -> Result<usize, IndexError> {

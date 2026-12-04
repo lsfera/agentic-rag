@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use agentic_rag::chunk::Chunk;
 use agentic_rag::contract::{HealthStatus, Lang, ReindexState, SearchCodeInput};
-use agentic_rag::embed::BoxFut;
+use agentic_rag::embed::{BoxFut, Embedder};
 use agentic_rag::service::{ReindexError, ToolError};
 use agentic_rag::store::{Hit, IndexMeta, MemoryStore, Store, StoreError};
 use common::{Harness, TestEmbedder, TestRepo};
@@ -557,6 +557,32 @@ async fn a_non_utf8_path_is_skipped() {
     let status = h.reindex().await;
     assert_eq!(status.state, ReindexState::Idle, "{status:?}");
     assert_eq!(status.indexed_sha, Some(sha));
+}
+
+#[tokio::test]
+async fn changed_index_settings_rebuild_an_unchanged_commit() {
+    let repo = TestRepo::new();
+    repo.seed();
+    let store = Arc::new(MemoryStore::default());
+    let embedder = TestEmbedder::new();
+    let index = async |extra: &[(&str, &str)]| {
+        let service = agentic_rag::build_service(
+            &common::config(repo.path(), extra),
+            Arc::clone(&embedder) as Arc<dyn Embedder>,
+            Arc::clone(&store) as Arc<dyn Store>,
+        )
+        .unwrap();
+        service.start_reindex(None).await.unwrap();
+        let status = common::wait_finished(&service).await;
+        assert_eq!(status.state, ReindexState::Idle, "{status:?}");
+        store.load_meta().await.unwrap().unwrap().generation
+    };
+    assert_eq!(index(&[]).await, 1);
+    assert_eq!(index(&[]).await, 1, "same settings: nothing to do");
+    assert_eq!(index(&[("RAG_MAX_FILE_BYTES", "60")]).await, 2);
+    // README.md is the only seeded document that small.
+    let visible = store.count(2).await.unwrap();
+    assert!(visible < store.count(1).await.unwrap(), "{visible}");
 }
 
 /// A [`MemoryStore`] that can stop right after `gc` until told to continue, or fail searches.

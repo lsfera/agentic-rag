@@ -32,6 +32,9 @@ pub struct IndexMeta {
     pub embed_model: String,
     pub dims: usize,
     pub contract_version: u32,
+    /// How the chunks were produced; a difference forces a full rebuild.
+    #[serde(default)]
+    pub settings: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
