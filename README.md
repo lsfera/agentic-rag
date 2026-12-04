@@ -117,7 +117,8 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 ## Release
 
 Push a tag `vX.Y.Z` that matches `Cargo.toml`.
-[`release.yml`](.github/workflows/release.yml) then:
+[`release.yml`](.github/workflows/release.yml) then runs the whole CI workflow and, if it
+passes:
 - builds `linux/amd64` and `linux/arm64` on native runners
 - pushes `ghcr.io/<owner>/agentic-rag:X.Y.Z` and `:X.Y`, with SBOM and SLSA provenance
 - signs the index with cosign (keyless)
