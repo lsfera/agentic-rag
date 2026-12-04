@@ -9,6 +9,7 @@ use std::time::Duration;
 use agentic_rag::chunk::Chunk;
 use agentic_rag::contract::{HealthStatus, Lang, ReindexState, SearchCodeInput};
 use agentic_rag::embed::{BoxFut, Embedder};
+use agentic_rag::request::{ChunkId, SearchRequest};
 use agentic_rag::service::{ReindexError, ToolError};
 use agentic_rag::store::{Hit, IndexMeta, QdrantStore, Store, StoreError};
 use common::{Harness, TestEmbedder, TestQdrant, TestRepo};
@@ -25,7 +26,7 @@ fn query(q: &str) -> SearchCodeInput {
 
 async fn top_paths(h: &Harness, input: SearchCodeInput) -> Vec<String> {
     h.service
-        .search(input)
+        .search(common::request(input))
         .await
         .unwrap()
         .results
@@ -39,7 +40,7 @@ async fn full_then_incremental_reindex_follows_the_branch() {
     let h = Harness::new(&[]).await;
     let sha1 = h.repo.seed();
 
-    let accepted = h.service.start_reindex(None).await.unwrap();
+    let accepted = h.service.start_reindex().await.unwrap();
     assert_eq!(accepted.from_sha, None);
     assert_eq!(accepted.to_sha, sha1);
     let status = common::wait_finished(&h.service).await;
@@ -55,10 +56,10 @@ async fn full_then_incremental_reindex_follows_the_branch() {
     // Scope: lockfiles, binaries and markdown outside docs/ are never indexed.
     let out = h
         .service
-        .search(SearchCodeInput {
+        .search(common::request(SearchCodeInput {
             k: Some(32),
             ..query("parse config")
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(out.indexed_sha, sha1);
@@ -85,10 +86,10 @@ async fn full_then_incremental_reindex_follows_the_branch() {
     // Filters.
     let md = h
         .service
-        .search(SearchCodeInput {
+        .search(common::request(SearchCodeInput {
             lang: Some(Lang::Markdown),
             ..query("vector storage")
-        })
+        }))
         .await
         .unwrap();
     assert!(!md.results.is_empty() && md.results.iter().all(|r| r.lang == Lang::Markdown));
@@ -117,7 +118,11 @@ async fn full_then_incremental_reindex_follows_the_branch() {
 
     // get_chunk returns the full text of a hit.
     let hit = &out.results[0];
-    let chunk = h.service.get_chunk(hit.id.clone()).await.unwrap();
+    let chunk = h
+        .service
+        .get_chunk(common::chunk_id(hit.id.clone()))
+        .await
+        .unwrap();
     assert_eq!(
         (chunk.path.as_str(), chunk.start_line),
         ("src/config.rs", hit.start_line)
@@ -133,7 +138,7 @@ async fn full_then_incremental_reindex_follows_the_branch() {
         .write("src/auth.rs", "/// Verifies a bearer token and returns the authenticated user.\npub fn authenticate_user(token: &str) -> Option<User> {\n    verify_token(token)\n}\n");
     let sha2 = h.repo.commit("change");
 
-    let accepted = h.service.start_reindex(None).await.unwrap();
+    let accepted = h.service.start_reindex().await.unwrap();
     assert_eq!(accepted.from_sha.as_deref(), Some(sha1.as_str()));
     assert_eq!(
         common::wait_finished(&h.service)
@@ -152,10 +157,10 @@ async fn full_then_incremental_reindex_follows_the_branch() {
 
     let after = h
         .service
-        .search(SearchCodeInput {
+        .search(common::request(SearchCodeInput {
             k: Some(32),
             ..query("authenticate user token")
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(after.indexed_sha, sha2);
@@ -166,7 +171,7 @@ async fn full_then_incremental_reindex_follows_the_branch() {
     );
     assert!(
         h.service
-            .search(query("render markdown page"))
+            .search(common::request(query("render markdown page")))
             .await
             .unwrap()
             .results[0]
@@ -175,7 +180,7 @@ async fn full_then_incremental_reindex_follows_the_branch() {
     );
     // The old chunk id is gone from the current generation.
     assert_eq!(
-        h.service.get_chunk(hit.id.clone()).await,
+        h.service.get_chunk(common::chunk_id(hit.id.clone())).await,
         Err(ToolError::NotFound(hit.id.clone()))
     );
 
@@ -191,7 +196,7 @@ async fn full_then_incremental_reindex_follows_the_branch() {
 
     // Reindexing the same commit is a no-op.
     let embedded = h.embedder.texts_embedded();
-    let again = h.service.start_reindex(None).await.unwrap();
+    let again = h.service.start_reindex().await.unwrap();
     assert_eq!(again.from_sha.as_deref(), Some(sha2.as_str()));
     common::wait_finished(&h.service).await;
     assert_eq!(h.embedder.texts_embedded(), embedded);
@@ -217,7 +222,7 @@ async fn a_failed_reindex_keeps_serving_the_previous_index_and_is_rolled_back() 
 
     // The second embedding call of the reindex fails after one batch was written.
     h.embedder.fail_after(1);
-    h.service.start_reindex(None).await.unwrap();
+    h.service.start_reindex().await.unwrap();
     let status = common::wait_finished(&h.service).await;
     assert_eq!(status.state, ReindexState::Failed);
     assert!(status.error.unwrap().contains("injected failure"));
@@ -230,7 +235,11 @@ async fn a_failed_reindex_keeps_serving_the_previous_index_and_is_rolled_back() 
 
     // Readers still see generation 1, unaffected by the partial generation 2.
     h.embedder.heal();
-    let out = h.service.search(query("render template")).await.unwrap();
+    let out = h
+        .service
+        .search(common::request(query("render template")))
+        .await
+        .unwrap();
     assert_eq!(out.indexed_sha, sha1);
     assert_eq!(out.results[0].path, "src/render.rs");
     assert!(out.results.iter().all(|r| !r.path.starts_with("src/extra")));
@@ -292,53 +301,12 @@ async fn an_unknown_previous_commit_triggers_a_full_rebuild() {
 }
 
 #[tokio::test]
-async fn refs_are_validated_before_any_work() {
-    let h = Harness::new(&[]).await;
-    h.repo.seed();
-    for bad in [
-        "--upload-pack=touch /tmp/x",
-        "no-such-branch",
-        "main\nother",
-        "",
-    ] {
-        let err = h.service.start_reindex(Some(bad.into())).await.unwrap_err();
-        assert!(
-            matches!(err, ReindexError::NotBaseRef { .. }),
-            "{bad:?}: {err:?}"
-        );
-    }
-    assert_eq!(h.service.status().await.state, ReindexState::Idle);
-}
-
-#[tokio::test]
-async fn only_the_base_ref_can_be_indexed() {
-    let h = Harness::new(&[]).await;
-    let sha = h.repo.seed();
-    h.repo.git(&["checkout", "-q", "-b", "agent/work"]);
-    h.repo.write("src/poison.rs", "pub fn poison() {}\n");
-    let other = h.repo.commit("not on the base branch");
-
-    // Refs that exist, in any spelling other than the configured one.
-    for ref_ in ["agent/work", "HEAD", other.as_str(), sha.as_str()] {
-        let err = h.service.start_reindex(Some(ref_.into())).await;
-        assert!(err.is_err(), "{ref_:?} was accepted: {err:?}");
-    }
-    assert_eq!(h.service.status().await.state, ReindexState::Idle);
-    assert_eq!(h.service.health().indexed_sha, None);
-
-    // Naming the base ref is the same as an empty request.
-    let accepted = h.service.start_reindex(Some("main".into())).await.unwrap();
-    assert_eq!(accepted.to_sha, sha);
-    common::wait_finished(&h.service).await;
-}
-
-#[tokio::test]
 async fn a_second_reindex_while_one_runs_is_a_conflict() {
     let h = Harness::new(&[]).await;
     h.repo.seed();
     h.embedder.set_gate(false);
-    let first = h.service.start_reindex(None).await.unwrap();
-    match h.service.start_reindex(None).await {
+    let first = h.service.start_reindex().await.unwrap();
+    match h.service.start_reindex().await {
         Err(ReindexError::Conflict { job }) => assert_eq!(job, first.job),
         other => panic!("expected a conflict, got {other:?}"),
     }
@@ -352,15 +320,15 @@ async fn a_second_reindex_while_one_runs_is_a_conflict() {
         common::wait_finished(&h.service).await.state,
         ReindexState::Idle
     );
-    h.service.start_reindex(None).await.unwrap();
+    h.service.start_reindex().await.unwrap();
     common::wait_finished(&h.service).await;
 }
 
 #[tokio::test]
-async fn tool_arguments_are_validated() {
+async fn tool_arguments_are_parsed_before_they_reach_the_service() {
     let h = Harness::new(&[]).await;
     assert_eq!(
-        h.service.search(query("anything")).await,
+        h.service.search(common::request(query("anything"))).await,
         Err(ToolError::NotIndexed)
     );
     h.repo.seed();
@@ -381,21 +349,15 @@ async fn tool_arguments_are_validated() {
             ..query("q")
         },
     ] {
-        assert!(matches!(
-            h.service.search(bad).await,
-            Err(ToolError::InvalidArgument(_))
-        ));
+        assert!(SearchRequest::try_from(bad).is_err());
     }
-    assert!(matches!(
-        h.service.get_chunk(" ".into()).await,
-        Err(ToolError::InvalidArgument(_))
-    ));
+    assert!(ChunkId::try_from(" ".to_owned()).is_err());
     assert_eq!(
         h.service
-            .search(SearchCodeInput {
+            .search(common::request(SearchCodeInput {
                 k: Some(1),
                 ..query("q")
-            })
+            }))
             .await
             .unwrap()
             .results
@@ -418,23 +380,28 @@ async fn searches_during_garbage_collection_still_see_the_previous_index() {
         Arc::clone(&store) as Arc<dyn Store>,
     )
     .unwrap();
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     common::wait_finished(&service).await;
     let render = || SearchCodeInput {
         path_glob: Some("src/render.rs".into()),
         k: Some(32),
         ..query("render template")
     };
-    let old = service.search(render()).await.unwrap().results.remove(0);
+    let old = service
+        .search(common::request(render()))
+        .await
+        .unwrap()
+        .results
+        .remove(0);
 
     repo.write("src/render.rs", "pub fn render_markdown() {}\n");
     let sha2 = repo.commit("replace render");
     store.pause.store(true, Ordering::SeqCst);
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     // gc has run, but the reindex job has not yet switched readers to the new generation.
     store.collected.notified().await;
 
-    let during = service.search(render()).await.unwrap();
+    let during = service.search(common::request(render())).await.unwrap();
     assert_eq!(during.indexed_sha, sha1);
     assert_eq!(
         during.results.len(),
@@ -443,13 +410,17 @@ async fn searches_during_garbage_collection_still_see_the_previous_index() {
     );
     assert_eq!(during.results[0].id, old.id);
     assert_eq!(
-        service.get_chunk(old.id.clone()).await.unwrap().indexed_sha,
+        service
+            .get_chunk(common::chunk_id(old.id.clone()))
+            .await
+            .unwrap()
+            .indexed_sha,
         sha1
     );
 
     store.resume.notify_one();
     common::wait_finished(&service).await;
-    let after = service.search(render()).await.unwrap();
+    let after = service.search(common::request(render())).await.unwrap();
     assert_eq!(after.indexed_sha, sha2);
     assert!(after.results[0].snippet.contains("render_markdown"));
     // A reader that pinned generation 1 before the switch can still finish.
@@ -459,7 +430,7 @@ async fn searches_during_garbage_collection_still_see_the_previous_index() {
     store.pause.store(false, Ordering::SeqCst);
     repo.write("src/new.rs", "pub fn brand_new() {}\n");
     repo.commit("add a file");
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     common::wait_finished(&service).await;
     assert!(store.get(old.id, 1).await.unwrap().is_none());
     assert_eq!(qdrant.point_count().await, service.health().chunks);
@@ -527,7 +498,7 @@ async fn a_missing_base_ref_is_degraded_until_it_appears() {
     .expect("health names the missing ref");
     assert_eq!(h.service.health().status, HealthStatus::Degraded);
 
-    // A bad ref from a caller is the caller's problem; a fetched base ref heals.
+    // A fetched base ref heals.
     h.repo
         .git(&["update-ref", "refs/remotes/origin/main", &sha]);
     tokio::time::timeout(Duration::from_secs(10), startup)
@@ -535,7 +506,6 @@ async fn a_missing_base_ref_is_degraded_until_it_appears() {
         .expect("startup retries the initial reindex")
         .unwrap();
     common::wait_finished(&h.service).await;
-    assert!(h.service.start_reindex(Some("nope".into())).await.is_err());
     let health = h.service.health();
     assert_eq!(health.status, HealthStatus::Ok, "{health:?}");
     assert_eq!(health.indexed_sha, Some(sha));
@@ -553,17 +523,25 @@ async fn a_store_outage_degrades_health_until_a_search_succeeds() {
         Arc::clone(&store) as Arc<dyn Store>,
     )
     .unwrap();
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     common::wait_finished(&service).await;
 
     store.fail_search.store(true, Ordering::SeqCst);
-    assert!(service.search(query("parse config")).await.is_err());
+    assert!(
+        service
+            .search(common::request(query("parse config")))
+            .await
+            .is_err()
+    );
     let health = service.health();
     assert_eq!(health.status, HealthStatus::Degraded, "{health:?}");
     assert!(health.detail.unwrap().contains("injected outage"));
 
     store.fail_search.store(false, Ordering::SeqCst);
-    service.search(query("parse config")).await.unwrap();
+    service
+        .search(common::request(query("parse config")))
+        .await
+        .unwrap();
     assert_eq!(service.health().status, HealthStatus::Ok);
 }
 
@@ -602,7 +580,7 @@ async fn changed_index_settings_rebuild_an_unchanged_commit() {
             Arc::clone(&store) as Arc<dyn Store>,
         )
         .unwrap();
-        service.start_reindex(None).await.unwrap();
+        service.start_reindex().await.unwrap();
         let status = common::wait_finished(&service).await;
         assert_eq!(status.state, ReindexState::Idle, "{status:?}");
         store.load_meta().await.unwrap().unwrap().generation

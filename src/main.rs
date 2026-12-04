@@ -61,7 +61,7 @@ async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env().context("invalid configuration")?;
     tracing::info!(
         repo = %config.repo_path.display(),
-        base_ref = config.base_ref,
+        base_ref = %config.base_ref,
         embed_url = config.embed_url,
         embed_model = config.embed_model,
         qdrant_url = config.qdrant_url,

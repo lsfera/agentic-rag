@@ -9,6 +9,8 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::config::GitRef;
+
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("could not run git: {0}")]
@@ -72,9 +74,7 @@ impl GitRepo {
     }
 
     /// Resolves `git_ref` to a full commit SHA.
-    pub async fn resolve(&self, git_ref: &str) -> Result<String, GitError> {
-        crate::config::validate_ref("ref", git_ref)
-            .map_err(|_| GitError::InvalidRef(git_ref.to_owned()))?;
+    pub async fn resolve(&self, git_ref: &GitRef) -> Result<String, GitError> {
         let spec = format!("{git_ref}^{{commit}}");
         let out = self
             .run(&[
@@ -86,7 +86,7 @@ impl GitRepo {
             ])
             .await
             .map_err(|e| match e {
-                GitError::Failed { .. } => GitError::InvalidRef(git_ref.to_owned()),
+                GitError::Failed { .. } => GitError::InvalidRef(git_ref.to_string()),
                 other => other,
             })?;
         let sha = String::from_utf8_lossy(&out).trim().to_owned();

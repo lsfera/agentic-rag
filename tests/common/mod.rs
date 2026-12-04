@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentic_rag::config::Config;
+use agentic_rag::contract::SearchCodeInput;
 use agentic_rag::contract::{ReindexState, ReindexStatus};
 use agentic_rag::embed::{BoxFut, EmbedError, Embedder, HashEmbedder};
+use agentic_rag::request::{ChunkId, SearchRequest};
 use agentic_rag::service::Service;
 use agentic_rag::store::{QdrantStore, Store};
 use qdrant_client::Qdrant;
@@ -294,13 +296,22 @@ impl Harness {
 
     /// Starts a reindex of the base ref and waits until it has finished.
     pub async fn reindex(&self) -> ReindexStatus {
-        self.service.start_reindex(None).await.unwrap();
+        self.service.start_reindex().await.unwrap();
         wait_finished(&self.service).await
     }
 
     pub fn repo_path(&self) -> PathBuf {
         self.repo.path().to_path_buf()
     }
+}
+
+/// Input a test knows to be valid, parsed as a front end would.
+pub fn request(input: SearchCodeInput) -> SearchRequest {
+    input.try_into().expect("valid search input")
+}
+
+pub fn chunk_id(id: impl Into<String>) -> ChunkId {
+    id.into().try_into().expect("valid chunk id")
 }
 
 pub async fn wait_finished(service: &Service) -> ReindexStatus {

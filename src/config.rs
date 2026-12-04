@@ -24,7 +24,7 @@ pub struct Config {
     /// Read-only mount of the target repository (`RAG_REPO_PATH`).
     pub repo_path: PathBuf,
     /// Ref that is indexed by default (`RAG_BASE_REF`).
-    pub base_ref: String,
+    pub base_ref: GitRef,
     /// Ollama base URL (`RAG_EMBED_URL`).
     pub embed_url: String,
     /// Ollama embedding model (`RAG_EMBED_MODEL`).
@@ -65,7 +65,7 @@ impl Config {
 
         let repo_path = PathBuf::from(get("RAG_REPO_PATH").unwrap_or_else(|| "/repo".into()));
         let base_ref = get("RAG_BASE_REF").unwrap_or_else(|| "origin/main".into());
-        validate_ref("RAG_BASE_REF", &base_ref)?;
+        let base_ref = GitRef::parse("RAG_BASE_REF", base_ref)?;
 
         let embed_url = get("RAG_EMBED_URL")
             .unwrap_or_else(|| "http://host.docker.internal:11434".into())
@@ -175,28 +175,41 @@ fn sanitize(raw: &str) -> String {
             _ => '_',
         })
         .collect();
-    Some(mapped.trim_matches('_'))
-        .filter(|trimmed| !trimmed.is_empty())
-        .unwrap_or("x")
-        .to_owned()
+    match mapped.trim_matches('_') {
+        "" => "x".to_owned(),
+        trimmed => trimmed.to_owned(),
+    }
 }
 
-/// Rejects refs that could be mistaken for options or carry control characters.
-pub fn validate_ref(var: &'static str, value: &str) -> Result<(), ConfigError> {
-    if value.is_empty() || value.len() > 255 {
-        return Err(invalid(var, value, "must be 1..=255 characters"));
+/// A ref name that is safe to hand to git: it cannot be mistaken for an option and carries no
+/// whitespace or control characters. Whether it resolves is for the repository to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRef(String);
+
+impl GitRef {
+    pub fn parse(var: &'static str, value: String) -> Result<Self, ConfigError> {
+        let reject = |reason| Err(invalid(var, &value, reason));
+        if value.is_empty() || value.len() > 255 {
+            return reject("must be 1..=255 characters");
+        }
+        if value.starts_with('-') {
+            return reject("must not start with '-'");
+        }
+        if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return reject("must not contain whitespace or control characters");
+        }
+        Ok(Self(value))
     }
-    if value.starts_with('-') {
-        return Err(invalid(var, value, "must not start with '-'"));
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
-    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(invalid(
-            var,
-            value,
-            "must not contain whitespace or control characters",
-        ));
+}
+
+impl std::fmt::Display for GitRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
-    Ok(())
 }
 
 fn parse_opt<T: std::str::FromStr>(
@@ -240,7 +253,7 @@ mod tests {
     fn defaults_match_the_contract() {
         let c = config(&[]).unwrap();
         assert_eq!(c.repo_path, PathBuf::from("/repo"));
-        assert_eq!(c.base_ref, "origin/main");
+        assert_eq!(c.base_ref.as_str(), "origin/main");
         assert_eq!(c.qdrant_url, "http://qdrant:6334");
         assert_eq!(c.listen, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(c.repo_slug, "repo");
@@ -254,7 +267,7 @@ mod tests {
     #[test]
     fn empty_values_fall_back_to_defaults() {
         let c = config(&[("RAG_BASE_REF", "  "), ("RAG_REPO_SLUG", "")]).unwrap();
-        assert_eq!(c.base_ref, "origin/main");
+        assert_eq!(c.base_ref.as_str(), "origin/main");
     }
 
     #[test]

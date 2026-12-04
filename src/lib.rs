@@ -13,6 +13,7 @@ pub mod git;
 pub mod http;
 pub mod index;
 pub mod mcp;
+pub mod request;
 pub mod scope;
 pub mod service;
 pub mod store;
@@ -83,7 +84,7 @@ pub async fn startup(service: Arc<Service>, index_on_start: bool, shutdown: Canc
     // The base ref may not exist yet (nothing fetched): keep trying, `/health` says why.
     let mut delay = Duration::from_secs(1);
     loop {
-        match service.start_reindex(None).await {
+        match service.start_reindex().await {
             Ok(job) => {
                 tracing::info!(
                     job = job.job,

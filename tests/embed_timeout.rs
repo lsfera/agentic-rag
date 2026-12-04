@@ -74,7 +74,7 @@ async fn a_reindex_against_a_silent_backend_fails_and_can_be_started_again() {
 
     for _ in 0..2 {
         // A job stuck in `running` would turn the second start into a conflict.
-        service.start_reindex(None).await.unwrap();
+        service.start_reindex().await.unwrap();
         let status = tokio::time::timeout(GUARD, common::wait_finished(&service))
             .await
             .expect("the reindex hung");
@@ -96,12 +96,12 @@ async fn a_search_gives_up_long_before_indexing_would() {
         Arc::clone(&qdrant.store) as _,
     )
     .unwrap();
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     common::wait_finished(&service).await;
 
     // The backend stops answering; the embedder itself would wait indefinitely.
     embedder.set_gate(false);
-    let result = tokio::time::timeout(GUARD, service.search(query()))
+    let result = tokio::time::timeout(GUARD, service.search(common::request(query())))
         .await
         .expect("the search hung");
     assert!(
@@ -111,7 +111,7 @@ async fn a_search_gives_up_long_before_indexing_would() {
     assert_eq!(service.health().status, HealthStatus::Degraded);
 
     embedder.set_gate(true);
-    service.search(query()).await.unwrap();
+    service.search(common::request(query())).await.unwrap();
     assert_eq!(service.health().status, HealthStatus::Ok);
 }
 
@@ -129,7 +129,7 @@ async fn a_search_does_not_wait_for_a_silent_backend_to_become_ready() {
         Arc::new(QdrantStore::connect("http://127.0.0.1:1").unwrap()),
     )
     .unwrap();
-    let result = tokio::time::timeout(GUARD, service.search(query()))
+    let result = tokio::time::timeout(GUARD, service.search(common::request(query())))
         .await
         .expect("the search hung");
     assert!(

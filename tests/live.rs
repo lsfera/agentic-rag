@@ -68,7 +68,7 @@ async fn full_lifecycle_against_qdrant() {
     service.ensure_ready().await.expect("Ollama reachable");
 
     // Full build.
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     let status = common::wait_finished(&service).await;
     assert_eq!(status.state, ReindexState::Idle, "{status:?}");
     let health = service.health();
@@ -77,10 +77,10 @@ async fn full_lifecycle_against_qdrant() {
     eprintln!("indexed {} chunks", health.chunks);
 
     let out = service
-        .search(query(pick(
+        .search(common::request(query(pick(
             "where is the configuration file read and parsed?",
             "parse_config configuration file",
-        )))
+        ))))
         .await
         .unwrap();
     eprintln!(
@@ -92,21 +92,21 @@ async fn full_lifecycle_against_qdrant() {
     );
     assert_eq!(out.results[0].path, "src/config.rs");
     let why = service
-        .search(SearchCodeInput {
+        .search(common::request(SearchCodeInput {
             lang: Some(Lang::Markdown),
             ..query(pick(
                 "why did we choose this vector database?",
                 "Qdrant vector storage",
             ))
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(why.results[0].path, "docs/adr/0001-use-qdrant.md");
     let users = service
-        .search(SearchCodeInput {
+        .search(common::request(SearchCodeInput {
             path_glob: Some("web/**".into()),
             ..query("load a page of users from the API")
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(users.results[0].path, "web/users.ts");
@@ -121,17 +121,17 @@ async fn full_lifecycle_against_qdrant() {
         .remove("src/config.rs");
     let sha2 = repo.commit("auth");
     embedder.fail_after(1);
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     assert_eq!(
         common::wait_finished(&service).await.state,
         ReindexState::Failed
     );
     embedder.heal();
     let during = service
-        .search(query(pick(
+        .search(common::request(query(pick(
             "where is the configuration file read and parsed?",
             "parse_config configuration file",
-        )))
+        ))))
         .await
         .unwrap();
     assert_eq!(during.indexed_sha, sha1);
@@ -143,24 +143,24 @@ async fn full_lifecycle_against_qdrant() {
     // Recovery: rollback, rebuild, gc.
     let status = common::wait_finished(&service).await;
     assert_ne!(status.state, ReindexState::Running);
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     let status = common::wait_finished(&service).await;
     assert_eq!(status.state, ReindexState::Idle, "{status:?}");
     assert_eq!(status.indexed_sha.as_deref(), Some(sha2.as_str()));
     let auth = service
-        .search(query(pick(
+        .search(common::request(query(pick(
             "check a bearer token to identify the user",
             "authenticate_user bearer token",
-        )))
+        ))))
         .await
         .unwrap();
     assert_eq!(auth.indexed_sha, sha2);
     assert_eq!(auth.results[0].path, "src/auth.rs");
     let all = service
-        .search(SearchCodeInput {
+        .search(common::request(SearchCodeInput {
             k: Some(32),
             ..query("configuration")
-        })
+        }))
         .await
         .unwrap();
     assert!(all.results.iter().all(|r| r.path != "src/config.rs"));
@@ -171,7 +171,10 @@ async fn full_lifecycle_against_qdrant() {
     // The previous generation survives the commit for readers still pinned to it.
     let previous = store.count(meta.generation - 1).await.unwrap();
     assert!(previous > 0, "previous generation kept");
-    let chunk = service.get_chunk(auth.results[0].id.clone()).await.unwrap();
+    let chunk = service
+        .get_chunk(common::chunk_id(auth.results[0].id.clone()))
+        .await
+        .unwrap();
     assert_eq!(chunk.path, "src/auth.rs");
     assert_eq!(chunk.indexed_sha, sha2);
     assert!(
@@ -183,7 +186,7 @@ async fn full_lifecycle_against_qdrant() {
     // The next commit only adds a file, so after it nothing but the live chunks remain.
     repo.write("src/extra.rs", "pub fn extra() {}\n");
     repo.commit("extra");
-    service.start_reindex(None).await.unwrap();
+    service.start_reindex().await.unwrap();
     let status = common::wait_finished(&service).await;
     assert_eq!(status.state, ReindexState::Idle, "{status:?}");
     assert_eq!(

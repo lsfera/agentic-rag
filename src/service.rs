@@ -4,19 +4,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use globset::{GlobBuilder, GlobMatcher};
+use globset::GlobMatcher;
 use tokio::sync::{Mutex, OnceCell, RwLock};
 use tokio::time::{Instant, timeout_at};
 
-use crate::config::collection_name;
+use crate::config::{GitRef, collection_name};
 use crate::contract::{
-    CONTRACT_VERSION, ChunkOutput, DEFAULT_K, Health, HealthStatus, MAX_K, MAX_QUERY_CHARS,
-    ReindexAccepted, ReindexState, ReindexStatus, SNIPPET_LINES, SearchCodeInput, SearchCodeOutput,
-    SearchHit,
+    CONTRACT_VERSION, ChunkOutput, Health, HealthStatus, ReindexAccepted, ReindexState,
+    ReindexStatus, SNIPPET_LINES, SearchCodeOutput, SearchHit,
 };
 use crate::embed::{EmbedError, Embedder};
 use crate::git::{GitError, GitRepo};
 use crate::index::{IndexError, Indexer};
+use crate::request::{ChunkId, SearchRequest};
 use crate::scope;
 use crate::store::{IndexMeta, Store, StoreError};
 
@@ -25,8 +25,6 @@ const MAX_CANDIDATES: usize = 256;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum ToolError {
-    #[error("invalid argument: {0}")]
-    InvalidArgument(String),
     #[error("the index has not been built yet; it is being built or POST /reindex starts it")]
     NotIndexed,
     #[error("{0}")]
@@ -39,10 +37,8 @@ pub enum ToolError {
 pub enum ReindexError {
     #[error("a reindex is already running")]
     Conflict { job: String },
-    #[error("only the base ref {base:?} can be indexed, not {requested:?}")]
-    NotBaseRef { requested: String, base: String },
     #[error(transparent)]
-    InvalidRef(GitError),
+    UnresolvableBaseRef(GitError),
     #[error("git failed: {0}")]
     Git(GitError),
 }
@@ -75,7 +71,7 @@ impl Problems {
 
 pub struct ServiceConfig {
     pub repo_slug: String,
-    pub base_ref: String,
+    pub base_ref: GitRef,
     /// Longest a tool call waits for the backends, far below what indexing allows.
     pub query_timeout: Duration,
 }
@@ -229,19 +225,15 @@ impl Service {
         }
     }
 
-    /// Starts a reindex of the base ref in the background. A caller may name that ref but no
-    /// other: the index is shared, and `/reindex` is reachable by every agent.
-    pub async fn start_reindex(
-        self: &Arc<Self>,
-        git_ref: Option<String>,
-    ) -> Result<ReindexAccepted, ReindexError> {
+    /// The one ref this instance indexes.
+    pub fn base_ref(&self) -> &GitRef {
+        &self.cfg.base_ref
+    }
+
+    /// Starts a reindex of the base ref in the background. There is no choice of ref: the
+    /// index is shared, and every agent can reach the front end that triggers this.
+    pub async fn start_reindex(self: &Arc<Self>) -> Result<ReindexAccepted, ReindexError> {
         let base = &self.cfg.base_ref;
-        if let Some(requested) = git_ref.filter(|r| r != base) {
-            return Err(ReindexError::NotBaseRef {
-                requested,
-                base: base.clone(),
-            });
-        }
         let mut job = self.job.lock().await;
         if let Job::Running { job } = &*job {
             return Err(ReindexError::Conflict { job: job.clone() });
@@ -250,9 +242,9 @@ impl Service {
         self.problems().base_ref = resolved
             .as_ref()
             .err()
-            .map(|e| format!("base ref {base:?} cannot be resolved: {e}"));
+            .map(|e| format!("base ref {:?} cannot be resolved: {e}", base.as_str()));
         let to_sha = resolved.map_err(|e| match e {
-            GitError::InvalidRef(_) => ReindexError::InvalidRef(e),
+            GitError::InvalidRef(_) => ReindexError::UnresolvableBaseRef(e),
             other => ReindexError::Git(other),
         })?;
         let from_sha = self
@@ -333,23 +325,13 @@ impl Service {
             .map_err(|e| ToolError::Unavailable(e.to_string()))
     }
 
-    pub async fn search(&self, input: SearchCodeInput) -> Result<SearchCodeOutput, ToolError> {
-        let query = input.query.trim();
-        if query.is_empty() {
-            return Err(ToolError::InvalidArgument("query must not be empty".into()));
-        }
-        if query.chars().count() > MAX_QUERY_CHARS {
-            return Err(ToolError::InvalidArgument(format!(
-                "query must be at most {MAX_QUERY_CHARS} characters"
-            )));
-        }
-        let k = input.k.unwrap_or(DEFAULT_K);
-        if !(1..=MAX_K).contains(&k) {
-            return Err(ToolError::InvalidArgument(format!(
-                "k must be between 1 and {MAX_K}"
-            )));
-        }
-        let glob = input.path_glob.as_deref().map(compile_glob).transpose()?;
+    pub async fn search(&self, request: SearchRequest) -> Result<SearchCodeOutput, ToolError> {
+        let SearchRequest {
+            query,
+            k,
+            glob,
+            lang,
+        } = request;
 
         let deadline = Instant::now() + self.cfg.query_timeout;
         self.ready_by(deadline).await?;
@@ -371,7 +353,7 @@ impl Service {
             });
         }
 
-        let embedded = timeout_at(deadline, self.embedder.embed(vec![query.to_owned()]))
+        let embedded = timeout_at(deadline, self.embedder.embed(vec![query]))
             .await
             .unwrap_or(Err(EmbedError::Timeout(self.cfg.query_timeout)));
         self.note_embed(&embedded);
@@ -380,7 +362,6 @@ impl Service {
             .pop()
             .ok_or_else(|| ToolError::Unavailable("embedding backend returned nothing".into()))?;
 
-        let k = k as usize;
         let limit = if glob.is_some() && paths.is_none() {
             MAX_CANDIDATES
         } else {
@@ -388,7 +369,7 @@ impl Service {
         };
         let hits = self
             .store
-            .search(vector, meta.generation, limit, input.lang, paths)
+            .search(vector, meta.generation, limit, lang, paths)
             .await;
         self.note_store(&hits);
         let hits = hits.map_err(store_unavailable)?;
@@ -431,13 +412,7 @@ impl Service {
         }
     }
 
-    pub async fn get_chunk(&self, id: String) -> Result<ChunkOutput, ToolError> {
-        let id = id.trim().to_owned();
-        if id.is_empty() || id.len() > 128 {
-            return Err(ToolError::InvalidArgument(
-                "id must be 1..=128 characters".into(),
-            ));
-        }
+    pub async fn get_chunk(&self, ChunkId(id): ChunkId) -> Result<ChunkOutput, ToolError> {
         self.ready_by(Instant::now() + self.cfg.query_timeout)
             .await?;
         let meta = self
@@ -467,26 +442,6 @@ fn store_unavailable(e: StoreError) -> ToolError {
     ToolError::Unavailable(e.to_string())
 }
 
-fn compile_glob(pattern: &str) -> Result<GlobMatcher, ToolError> {
-    let pattern = pattern.trim().trim_start_matches("./");
-    if pattern.is_empty() || pattern.len() > 512 {
-        return Err(ToolError::InvalidArgument(
-            "path_glob must be 1..=512 characters".into(),
-        ));
-    }
-    // gitignore-style: a pattern without '/' matches the file name at any depth.
-    let pattern = if pattern.contains('/') {
-        pattern.to_owned()
-    } else {
-        format!("**/{pattern}")
-    };
-    GlobBuilder::new(&pattern)
-        .literal_separator(true)
-        .build()
-        .map(|g| g.compile_matcher())
-        .map_err(|e| ToolError::InvalidArgument(format!("path_glob: {e}")))
-}
-
 fn snippet(content: &str) -> String {
     let mut lines = content.lines();
     let head: Vec<&str> = lines.by_ref().take(SNIPPET_LINES).collect();
@@ -500,22 +455,6 @@ fn snippet(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn globs_follow_gitignore_conventions() {
-        let g = compile_glob("src/**/*.rs").unwrap();
-        assert!(g.is_match("src/a/b.rs"));
-        assert!(g.is_match("src/b.rs"));
-        assert!(!g.is_match("tests/b.rs"));
-        let name_only = compile_glob("*.md").unwrap();
-        assert!(name_only.is_match("docs/adr/0001.md"));
-        assert!(name_only.is_match("README.md"));
-        let dir = compile_glob("docs/adr/**").unwrap();
-        assert!(dir.is_match("docs/adr/0001.md"));
-        assert!(!compile_glob("src/*.rs").unwrap().is_match("src/a/b.rs"));
-        assert!(compile_glob("").is_err());
-        assert!(compile_glob("src/[").is_err());
-    }
 
     #[test]
     fn snippets_are_capped() {
