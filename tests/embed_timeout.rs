@@ -9,8 +9,8 @@ use std::time::Duration;
 use agentic_rag::contract::{HealthStatus, ReindexState, SearchCodeInput};
 use agentic_rag::embed::{EmbedError, Embedder, OllamaEmbedder};
 use agentic_rag::service::ToolError;
-use agentic_rag::store::MemoryStore;
-use common::TestRepo;
+use agentic_rag::store::QdrantStore;
+use common::{TestQdrant, TestRepo};
 use tokio::net::TcpListener;
 
 const TIMEOUT: Duration = Duration::from_millis(200);
@@ -64,10 +64,11 @@ async fn a_reindex_against_a_silent_backend_fails_and_can_be_started_again() {
     let (url, _) = silent_backend().await;
     let repo = TestRepo::new();
     repo.seed();
+    let qdrant = TestQdrant::start().await;
     let service = agentic_rag::build_service(
         &common::config(repo.path(), &[]),
         Arc::new(embedder(&url)),
-        Arc::new(MemoryStore::default()),
+        Arc::clone(&qdrant.store) as _,
     )
     .unwrap();
 
@@ -88,10 +89,11 @@ async fn a_search_gives_up_long_before_indexing_would() {
     let repo = TestRepo::new();
     repo.seed();
     let embedder = common::TestEmbedder::new();
+    let qdrant = TestQdrant::start().await;
     let service = agentic_rag::build_service(
         &common::config(repo.path(), &[("RAG_QUERY_TIMEOUT_SECS", "1")]),
         Arc::clone(&embedder) as Arc<dyn Embedder>,
-        Arc::new(MemoryStore::default()),
+        Arc::clone(&qdrant.store) as _,
     )
     .unwrap();
     service.start_reindex(None).await.unwrap();
@@ -123,7 +125,8 @@ async fn a_search_does_not_wait_for_a_silent_backend_to_become_ready() {
     let service = agentic_rag::build_service(
         &common::config(repo.path(), &[("RAG_QUERY_TIMEOUT_SECS", "1")]),
         Arc::new(unknown),
-        Arc::new(MemoryStore::default()),
+        // Never contacted: the probe hangs first.
+        Arc::new(QdrantStore::connect("http://127.0.0.1:1").unwrap()),
     )
     .unwrap();
     let result = tokio::time::timeout(GUARD, service.search(query()))

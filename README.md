@@ -99,19 +99,20 @@ The image runs `agentic-rag healthcheck` as its Docker `HEALTHCHECK`, because it
 
 ## Tests
 
+The tests that store anything start a Qdrant container each with
+[testcontainers](https://rust.testcontainers.org/), using the image the contract pins, so
+`cargo test` needs Docker.
+
 ```sh
-cargo test                       # unit, contract, pipeline (temp git repo), HTTP + MCP client
-RAG_LIVE=1 QDRANT_URL=http://localhost:6334 RAG_EMBED_MODEL=hash cargo test --test live
-RAG_LIVE=1 QDRANT_URL=http://localhost:6334 RAG_EMBED_MODEL=bge-m3 cargo test --test live
+cargo test                                         # everything; the hash embedder replaces Ollama
+RAG_EMBED_MODEL=bge-m3 cargo test --test live      # also checks retrieval quality through Ollama
 ```
 
-The live test runs the full build → failed update → rollback → incremental update → gc cycle
-against a real Qdrant. With `bge-m3` it also checks retrieval quality through Ollama. It
-cleans up its collections.
+From inside a devcontainer that shares the host's Docker socket, you may have to say where
+published ports are reachable: `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal cargo test`.
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 - fmt, clippy `-D warnings` and the tests
-- the live test against a Qdrant service container
 - `cargo deny`
 - an image build with a read-only-rootfs smoke test
 

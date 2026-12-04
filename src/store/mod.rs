@@ -9,10 +9,8 @@
 //! never observe a half-built or half-collected index, and a crashed reindex is undone by
 //! [`Store::rollback_above`].
 
-mod memory;
 mod qdrant;
 
-pub use memory::MemoryStore;
 pub use qdrant::QdrantStore;
 
 use serde::{Deserialize, Serialize};
@@ -117,10 +115,6 @@ impl ChunkPayload {
             valid_from,
             valid_to: OPEN,
         }
-    }
-
-    pub(crate) fn visible_at(&self, generation: u64) -> bool {
-        self.valid_from <= generation && generation < self.valid_to
     }
 
     pub(crate) fn into_chunk(self) -> Chunk {

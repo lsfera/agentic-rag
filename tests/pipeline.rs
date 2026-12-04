@@ -1,4 +1,4 @@
-//! End-to-end indexing behaviour against a real git repository, with the in-memory store.
+//! End-to-end indexing behaviour against a real git repository and a real Qdrant.
 
 mod common;
 
@@ -10,8 +10,8 @@ use agentic_rag::chunk::Chunk;
 use agentic_rag::contract::{HealthStatus, Lang, ReindexState, SearchCodeInput};
 use agentic_rag::embed::{BoxFut, Embedder};
 use agentic_rag::service::{ReindexError, ToolError};
-use agentic_rag::store::{Hit, IndexMeta, MemoryStore, Store, StoreError};
-use common::{Harness, TestEmbedder, TestRepo};
+use agentic_rag::store::{Hit, IndexMeta, QdrantStore, Store, StoreError};
+use common::{Harness, TestEmbedder, TestQdrant, TestRepo};
 use tokio::sync::Notify;
 
 fn query(q: &str) -> SearchCodeInput {
@@ -184,7 +184,7 @@ async fn full_then_incremental_reindex_follows_the_branch() {
     let meta = h.store.load_meta().await.unwrap().unwrap();
     assert_eq!(meta.generation, 2);
     assert_eq!(
-        h.store.point_count() as u64,
+        h.qdrant.point_count().await,
         h.store.count(2).await.unwrap() + 2
     );
     assert_eq!(h.service.health().chunks, h.store.count(2).await.unwrap());
@@ -203,7 +203,7 @@ async fn a_failed_reindex_keeps_serving_the_previous_index_and_is_rolled_back() 
     let h = Harness::new(&[("RAG_EMBED_BATCH", "1")]).await;
     let sha1 = h.repo.seed();
     h.reindex().await;
-    let committed_points = h.store.point_count();
+    let committed_points = h.qdrant.point_count().await;
 
     for i in 0..5 {
         h.repo.write(
@@ -224,7 +224,7 @@ async fn a_failed_reindex_keeps_serving_the_previous_index_and_is_rolled_back() 
     assert_eq!(status.indexed_sha.as_deref(), Some(sha1.as_str()));
     assert_eq!(h.service.health().status, HealthStatus::Degraded);
     assert!(
-        h.store.point_count() > committed_points,
+        h.qdrant.point_count().await > committed_points,
         "the failed run left partial writes"
     );
 
@@ -248,7 +248,7 @@ async fn a_failed_reindex_keeps_serving_the_previous_index_and_is_rolled_back() 
     assert_eq!(meta.generation, 2);
     // No partial writes are left: only generation 2 and the replaced render chunk.
     assert_eq!(
-        h.store.point_count() as u64,
+        h.qdrant.point_count().await,
         h.store.count(2).await.unwrap() + 1
     );
     let extras = top_paths(
@@ -268,7 +268,7 @@ async fn an_unknown_previous_commit_triggers_a_full_rebuild() {
     let h = Harness::new(&[]).await;
     h.repo.seed();
     h.reindex().await;
-    let total = h.service.health().chunks as usize;
+    let total = h.service.health().chunks;
 
     // As after a force-push: the indexed commit no longer exists.
     let mut meta = h.store.load_meta().await.unwrap().unwrap();
@@ -281,13 +281,13 @@ async fn an_unknown_previous_commit_triggers_a_full_rebuild() {
     let status = h.reindex().await;
     assert_eq!(status.state, ReindexState::Idle, "{status:?}");
     assert!(
-        h.embedder.texts_embedded() - before > total,
+        (h.embedder.texts_embedded() - before) as u64 > total,
         "everything was re-embedded"
     );
     // The whole previous generation is kept until the next commit.
     assert_eq!(
-        h.store.point_count(),
-        total + h.service.health().chunks as usize
+        h.qdrant.point_count().await,
+        total + h.service.health().chunks
     );
 }
 
@@ -410,7 +410,8 @@ async fn tool_arguments_are_validated() {
 async fn searches_during_garbage_collection_still_see_the_previous_index() {
     let repo = TestRepo::new();
     let sha1 = repo.seed();
-    let store = Arc::new(TestStore::default());
+    let qdrant = TestQdrant::start().await;
+    let store = Arc::new(TestStore::new(&qdrant));
     let service = agentic_rag::build_service(
         &common::config(repo.path(), &[]),
         TestEmbedder::new(),
@@ -461,7 +462,7 @@ async fn searches_during_garbage_collection_still_see_the_previous_index() {
     service.start_reindex(None).await.unwrap();
     common::wait_finished(&service).await;
     assert!(store.get(old.id, 1).await.unwrap().is_none());
-    assert_eq!(store.inner.point_count() as u64, service.health().chunks);
+    assert_eq!(qdrant.point_count().await, service.health().chunks);
 }
 
 #[tokio::test]
@@ -512,10 +513,19 @@ async fn a_missing_base_ref_is_degraded_until_it_appears() {
         shutdown.clone(),
     ));
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let health = h.service.health();
-    assert_eq!(health.status, HealthStatus::Degraded, "{health:?}");
-    assert!(health.detail.unwrap().contains("origin/main"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !h
+            .service
+            .health()
+            .detail
+            .is_some_and(|d| d.contains("origin/main"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("health names the missing ref");
+    assert_eq!(h.service.health().status, HealthStatus::Degraded);
 
     // A bad ref from a caller is the caller's problem; a fetched base ref heals.
     h.repo
@@ -535,7 +545,8 @@ async fn a_missing_base_ref_is_degraded_until_it_appears() {
 async fn a_store_outage_degrades_health_until_a_search_succeeds() {
     let repo = TestRepo::new();
     repo.seed();
-    let store = Arc::new(TestStore::default());
+    let qdrant = TestQdrant::start().await;
+    let store = Arc::new(TestStore::new(&qdrant));
     let service = agentic_rag::build_service(
         &common::config(repo.path(), &[]),
         TestEmbedder::new(),
@@ -581,7 +592,8 @@ async fn a_non_utf8_path_is_skipped() {
 async fn changed_index_settings_rebuild_an_unchanged_commit() {
     let repo = TestRepo::new();
     repo.seed();
-    let store = Arc::new(MemoryStore::default());
+    let qdrant = TestQdrant::start().await;
+    let store = Arc::clone(&qdrant.store);
     let embedder = TestEmbedder::new();
     let index = async |extra: &[(&str, &str)]| {
         let service = agentic_rag::build_service(
@@ -603,14 +615,25 @@ async fn changed_index_settings_rebuild_an_unchanged_commit() {
     assert!(visible < store.count(1).await.unwrap(), "{visible}");
 }
 
-/// A [`MemoryStore`] that can stop right after `gc` until told to continue, or fail searches.
-#[derive(Default)]
+/// A [`QdrantStore`] that can stop right after `gc` until told to continue, or fail searches.
 struct TestStore {
-    inner: MemoryStore,
+    inner: Arc<QdrantStore>,
     pause: AtomicBool,
     collected: Notify,
     resume: Notify,
     fail_search: AtomicBool,
+}
+
+impl TestStore {
+    fn new(qdrant: &TestQdrant) -> Self {
+        Self {
+            inner: Arc::clone(&qdrant.store),
+            pause: Default::default(),
+            collected: Default::default(),
+            resume: Default::default(),
+            fail_search: Default::default(),
+        }
+    }
 }
 
 impl Store for TestStore {
