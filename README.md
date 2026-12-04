@@ -43,6 +43,7 @@ Qdrant (it retries with backoff), and then it builds the index of `RAG_BASE_REF`
 | `RAG_EMBED_URL` | `http://host.docker.internal:11434` | Ollama base URL. |
 | `RAG_EMBED_MODEL` | `bge-m3` | Ollama embedding model. It is part of the collection name. |
 | `RAG_EMBED_DIMS` | known per model, else probed | Embedding width. |
+| `RAG_EMBED_TIMEOUT_SECS` | `120` | Longest one embedding request may take. A timed-out request is not retried. |
 | `QDRANT_URL` | `http://qdrant:6334` | Qdrant **gRPC** URL. |
 | `RAG_REPO_SLUG` | directory name | `owner/name`. It is part of the collection name. |
 | `RAG_LISTEN` | `0.0.0.0:8080` | HTTP listen address. |

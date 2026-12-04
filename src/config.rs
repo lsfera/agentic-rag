@@ -2,6 +2,9 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::embed::DEFAULT_EMBED_TIMEOUT;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum ConfigError {
@@ -25,6 +28,8 @@ pub struct Config {
     pub embed_model: String,
     /// Embedding width; probed from the model when unset (`RAG_EMBED_DIMS`).
     pub embed_dims: Option<usize>,
+    /// Longest one embedding request may take (`RAG_EMBED_TIMEOUT_SECS`).
+    pub embed_timeout: Duration,
     /// Qdrant gRPC URL (`QDRANT_URL`).
     pub qdrant_url: String,
     /// `owner/name` of the repository; falls back to the directory name (`RAG_REPO_SLUG`).
@@ -65,6 +70,13 @@ impl Config {
         let embed_dims = parse_opt::<usize>("RAG_EMBED_DIMS", get("RAG_EMBED_DIMS"))?;
         if embed_dims == Some(0) {
             return Err(invalid("RAG_EMBED_DIMS", "0", "must be positive"));
+        }
+
+        let embed_timeout =
+            parse_opt::<u64>("RAG_EMBED_TIMEOUT_SECS", get("RAG_EMBED_TIMEOUT_SECS"))?
+                .map_or(DEFAULT_EMBED_TIMEOUT, Duration::from_secs);
+        if embed_timeout.is_zero() {
+            return Err(invalid("RAG_EMBED_TIMEOUT_SECS", "0", "must be positive"));
         }
 
         let qdrant_url = get("QDRANT_URL").unwrap_or_else(|| "http://qdrant:6334".into());
@@ -126,6 +138,7 @@ impl Config {
             embed_url,
             embed_model,
             embed_dims,
+            embed_timeout,
             qdrant_url,
             repo_slug,
             listen,
@@ -228,6 +241,7 @@ mod tests {
         assert_eq!(c.allowed_hosts, vec!["rag", "localhost", "127.0.0.1"]);
         assert!(c.index_on_start);
         assert_eq!(c.max_file_bytes, 512 * 1024);
+        assert_eq!(c.embed_timeout, Duration::from_secs(120));
     }
 
     #[test]
@@ -248,6 +262,7 @@ mod tests {
         ));
         assert!(config(&[("RAG_BASE_REF", "--upload-pack=x")]).is_err());
         assert!(config(&[("RAG_INDEX_ON_START", "maybe")]).is_err());
+        assert!(config(&[("RAG_EMBED_TIMEOUT_SECS", "0")]).is_err());
         assert!(config(&[("RAG_CHUNK_MIN_CHARS", "5000")]).is_err());
     }
 
