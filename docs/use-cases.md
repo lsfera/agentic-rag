@@ -51,7 +51,7 @@ flowchart LR
 | Goal | Find where something is implemented or decided before searching files broadly. |
 | Trigger | MCP tool `search_code(query, k?, path_glob?, lang?)` |
 | Precondition | An index has been committed. |
-| Success | Up to `k` hits (default 8, at most 32) with id, path, line range, symbol, score and a snippet of at most 40 lines, plus `indexed_sha`. |
+| Success | Up to `k` hits (default 8, at most 32) with id, path, line range, symbol, score and a snippet of at most 12 lines (`get_chunk` returns the whole chunk), plus `indexed_sha`. |
 
 Main flow:
 

@@ -37,7 +37,7 @@ impl RagMcp {
     #[tool(
         name = "search_code",
         description = "Semantic search over the repository's code and docs at the base branch. \
-Returns the k most relevant chunks with path, line range, symbol and a snippet. Narrow with \
+Returns the k most relevant chunks with path, line range, symbol and the first lines of each chunk (get_chunk returns the whole one). Narrow with \
 path_glob (gitignore-style, e.g. 'src/**/*.rs') or lang.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]

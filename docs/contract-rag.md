@@ -91,7 +91,7 @@ Output (`structuredContent`, also rendered as text):
 ```json
 { "indexed_sha": "<sha>",
   "results": [ { "id": "<stable chunk id>", "path": "src/lib.rs", "start_line": 10, "end_line": 42,
-                 "lang": "rust", "symbol": "fn parse_config", "score": 0.83, "snippet": "<≤40 lines>" } ] }
+                 "lang": "rust", "symbol": "fn parse_config", "score": 0.83, "snippet": "<≤12 lines; get_chunk returns the whole chunk>" } ] }
 ```
 ### `get_chunk`
 Input `{ "id": "string" }`. Output: `{ "id", "path", "start_line", "end_line", "lang", "content", "indexed_sha" }`.

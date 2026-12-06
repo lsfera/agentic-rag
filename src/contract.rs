@@ -16,7 +16,7 @@ pub const MAX_K: u32 = 32;
 /// Longest accepted query, in characters.
 pub const MAX_QUERY_CHARS: usize = 2000;
 /// Longest snippet returned per hit, in lines.
-pub const SNIPPET_LINES: usize = 40;
+pub const SNIPPET_LINES: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -158,7 +158,7 @@ pub struct SearchHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     pub score: f32,
-    /// At most 40 lines of the chunk.
+    /// At most [`SNIPPET_LINES`] lines of the chunk.
     pub snippet: String,
 }
 

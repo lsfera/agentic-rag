@@ -13,7 +13,7 @@ fn contract_version_is_1() {
     assert_eq!(CONTRACT_VERSION, 1);
     assert_eq!(
         (DEFAULT_K, MAX_K, MAX_QUERY_CHARS, SNIPPET_LINES),
-        (8, 32, 2000, 40)
+        (8, 32, 2000, 12)
     );
 }
 
