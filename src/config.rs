@@ -1,9 +1,15 @@
-//! Runtime configuration, read from the environment (see contract-rag.md).
+//! Runtime configuration, read from the environment (see docs/contract-rag.md).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
-#[derive(Debug, thiserror::Error, PartialEq)]
+use crate::embed::DEFAULT_EMBED_TIMEOUT;
+
+/// An agent waiting on a search is better told to fall back to grep than left hanging.
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("{var}={value:?} is invalid: {reason}")]
     Invalid {
@@ -13,18 +19,22 @@ pub enum ConfigError {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Read-only mount of the target repository (`RAG_REPO_PATH`).
     pub repo_path: PathBuf,
     /// Ref that is indexed by default (`RAG_BASE_REF`).
-    pub base_ref: String,
+    pub base_ref: GitRef,
     /// Ollama base URL (`RAG_EMBED_URL`).
     pub embed_url: String,
     /// Ollama embedding model (`RAG_EMBED_MODEL`).
     pub embed_model: String,
     /// Embedding width; probed from the model when unset (`RAG_EMBED_DIMS`).
     pub embed_dims: Option<usize>,
+    /// Longest one embedding request may take (`RAG_EMBED_TIMEOUT_SECS`).
+    pub embed_timeout: Duration,
+    /// Longest a tool call waits for the backends (`RAG_QUERY_TIMEOUT_SECS`).
+    pub query_timeout: Duration,
     /// Qdrant gRPC URL (`QDRANT_URL`).
     pub qdrant_url: String,
     /// `owner/name` of the repository; falls back to the directory name (`RAG_REPO_SLUG`).
@@ -55,7 +65,7 @@ impl Config {
 
         let repo_path = PathBuf::from(get("RAG_REPO_PATH").unwrap_or_else(|| "/repo".into()));
         let base_ref = get("RAG_BASE_REF").unwrap_or_else(|| "origin/main".into());
-        validate_ref("RAG_BASE_REF", &base_ref)?;
+        let base_ref = GitRef::parse("RAG_BASE_REF", base_ref)?;
 
         let embed_url = get("RAG_EMBED_URL")
             .unwrap_or_else(|| "http://host.docker.internal:11434".into())
@@ -67,13 +77,22 @@ impl Config {
             return Err(invalid("RAG_EMBED_DIMS", "0", "must be positive"));
         }
 
+        let seconds = |var, default| -> Result<Duration, ConfigError> {
+            let value = parse_opt::<u64>(var, get(var))?.map_or(default, Duration::from_secs);
+            if value.is_zero() {
+                return Err(invalid(var, "0", "must be positive"));
+            }
+            Ok(value)
+        };
+        let embed_timeout = seconds("RAG_EMBED_TIMEOUT_SECS", DEFAULT_EMBED_TIMEOUT)?;
+        let query_timeout = seconds("RAG_QUERY_TIMEOUT_SECS", DEFAULT_QUERY_TIMEOUT)?;
+
         let qdrant_url = get("QDRANT_URL").unwrap_or_else(|| "http://qdrant:6334".into());
 
         let repo_slug = get("RAG_REPO_SLUG").unwrap_or_else(|| {
             repo_path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "repo".into())
+                .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
         });
 
         let listen_raw = get("RAG_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into());
@@ -126,6 +145,8 @@ impl Config {
             embed_url,
             embed_model,
             embed_dims,
+            embed_timeout,
+            query_timeout,
             qdrant_url,
             repo_slug,
             listen,
@@ -146,38 +167,48 @@ pub fn collection_name(repo_slug: &str, embed_model: &str, dims: usize) -> Strin
 }
 
 fn sanitize(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if c.is_ascii_alphanumeric() || c == '-' {
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "x".into()
-    } else {
-        trimmed.to_owned()
+    let mapped: String = raw
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || c == '-' => c.to_ascii_lowercase(),
+            _ => '_',
+        })
+        .collect();
+    match mapped.trim_matches('_') {
+        "" => "x".to_owned(),
+        trimmed => trimmed.to_owned(),
     }
 }
 
-/// Rejects refs that could be mistaken for options or carry control characters.
-pub fn validate_ref(var: &'static str, value: &str) -> Result<(), ConfigError> {
-    if value.is_empty() || value.len() > 255 {
-        return Err(invalid(var, value, "must be 1..=255 characters"));
+/// A ref name that is safe to hand to git: it cannot be mistaken for an option and carries no
+/// whitespace or control characters. Whether it resolves is for the repository to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRef(String);
+
+impl GitRef {
+    pub fn parse(var: &'static str, value: String) -> Result<Self, ConfigError> {
+        let reject = |reason| Err(invalid(var, &value, reason));
+        if value.is_empty() || value.len() > 255 {
+            return reject("must be 1..=255 characters");
+        }
+        if value.starts_with('-') {
+            return reject("must not start with '-'");
+        }
+        if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return reject("must not contain whitespace or control characters");
+        }
+        Ok(Self(value))
     }
-    if value.starts_with('-') {
-        return Err(invalid(var, value, "must not start with '-'"));
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
-    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(invalid(
-            var,
-            value,
-            "must not contain whitespace or control characters",
-        ));
+}
+
+impl std::fmt::Display for GitRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
-    Ok(())
 }
 
 fn parse_opt<T: std::str::FromStr>(
@@ -221,19 +252,21 @@ mod tests {
     fn defaults_match_the_contract() {
         let c = config(&[]).unwrap();
         assert_eq!(c.repo_path, PathBuf::from("/repo"));
-        assert_eq!(c.base_ref, "origin/main");
+        assert_eq!(c.base_ref.as_str(), "origin/main");
         assert_eq!(c.qdrant_url, "http://qdrant:6334");
         assert_eq!(c.listen, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(c.repo_slug, "repo");
         assert_eq!(c.allowed_hosts, vec!["rag", "localhost", "127.0.0.1"]);
         assert!(c.index_on_start);
         assert_eq!(c.max_file_bytes, 512 * 1024);
+        assert_eq!(c.embed_timeout, Duration::from_secs(120));
+        assert_eq!(c.query_timeout, Duration::from_secs(15));
     }
 
     #[test]
     fn empty_values_fall_back_to_defaults() {
         let c = config(&[("RAG_BASE_REF", "  "), ("RAG_REPO_SLUG", "")]).unwrap();
-        assert_eq!(c.base_ref, "origin/main");
+        assert_eq!(c.base_ref.as_str(), "origin/main");
     }
 
     #[test]
@@ -248,6 +281,8 @@ mod tests {
         ));
         assert!(config(&[("RAG_BASE_REF", "--upload-pack=x")]).is_err());
         assert!(config(&[("RAG_INDEX_ON_START", "maybe")]).is_err());
+        assert!(config(&[("RAG_EMBED_TIMEOUT_SECS", "0")]).is_err());
+        assert!(config(&[("RAG_QUERY_TIMEOUT_SECS", "0")]).is_err());
         assert!(config(&[("RAG_CHUNK_MIN_CHARS", "5000")]).is_err());
     }
 

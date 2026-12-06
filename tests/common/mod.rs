@@ -1,4 +1,5 @@
-//! Test fixtures: a throwaway git repository, a controllable embedder, and a wired service.
+//! Test fixtures: a throwaway git repository, a Qdrant container, a controllable embedder,
+//! and a wired service.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -8,13 +9,75 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agentic_rag::config::Config;
+use agentic_rag::contract::SearchCodeInput;
 use agentic_rag::contract::{ReindexState, ReindexStatus};
 use agentic_rag::embed::{BoxFut, EmbedError, Embedder, HashEmbedder};
+use agentic_rag::request::{ChunkId, SearchRequest};
 use agentic_rag::service::Service;
-use agentic_rag::store::{MemoryStore, Store};
+use agentic_rag::store::{QdrantStore, Store};
+use qdrant_client::Qdrant;
+use qdrant_client::qdrant::CountPointsBuilder;
+use testcontainers::core::{IntoContainerPort, WaitFor};
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, GenericImage};
 use tokio::sync::watch;
 
 pub const DIMS: usize = 64;
+
+/// The deployment contract pins the Qdrant image; tests run exactly that one.
+const CONTRACT: &str = include_str!("../../docs/contract-rag.md");
+
+fn qdrant_image() -> GenericImage {
+    let (name, tag) = CONTRACT
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("image: qdrant/qdrant:"))
+        .map(|tag| ("qdrant/qdrant", tag.trim()))
+        .expect("the contract names the Qdrant image");
+    GenericImage::new(name, tag)
+}
+
+/// A throwaway Qdrant in a container of its own, removed when dropped.
+pub struct TestQdrant {
+    url: String,
+    pub store: Arc<QdrantStore>,
+    _container: ContainerAsync<GenericImage>,
+}
+
+impl TestQdrant {
+    pub async fn start() -> Self {
+        let container = qdrant_image()
+            .with_exposed_port(6334.tcp())
+            .with_wait_for(WaitFor::message_on_stdout("Qdrant gRPC listening"))
+            .start()
+            .await
+            .expect("Docker is needed to start Qdrant");
+        let url = format!(
+            "http://{}:{}",
+            container.get_host().await.unwrap(),
+            container.get_host_port_ipv4(6334.tcp()).await.unwrap()
+        );
+        let store = Arc::new(QdrantStore::connect(&url).unwrap());
+        Self {
+            url,
+            store,
+            _container: container,
+        }
+    }
+
+    /// Total stored points, visible or not.
+    pub async fn point_count(&self) -> u64 {
+        Qdrant::from_url(&self.url)
+            .skip_compatibility_check()
+            .build()
+            .unwrap()
+            .count(CountPointsBuilder::new(self.store.collection().unwrap()).exact(true))
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .count
+    }
+}
 
 /// A git repository in a temporary directory, isolated from the user's git config.
 pub struct TestRepo {
@@ -204,7 +267,8 @@ pub fn config(repo: &Path, extra: &[(&str, &str)]) -> Config {
 pub struct Harness {
     pub repo: TestRepo,
     pub embedder: Arc<TestEmbedder>,
-    pub store: Arc<MemoryStore>,
+    pub store: Arc<QdrantStore>,
+    pub qdrant: TestQdrant,
     pub service: Arc<Service>,
 }
 
@@ -212,7 +276,8 @@ impl Harness {
     pub async fn new(extra: &[(&str, &str)]) -> Self {
         let repo = TestRepo::new();
         let embedder = TestEmbedder::new();
-        let store = Arc::new(MemoryStore::new());
+        let qdrant = TestQdrant::start().await;
+        let store = Arc::clone(&qdrant.store);
         let service = agentic_rag::build_service(
             &config(repo.path(), extra),
             Arc::clone(&embedder) as Arc<dyn Embedder>,
@@ -224,19 +289,29 @@ impl Harness {
             repo,
             embedder,
             store,
+            qdrant,
             service,
         }
     }
 
     /// Starts a reindex of the base ref and waits until it has finished.
     pub async fn reindex(&self) -> ReindexStatus {
-        self.service.start_reindex(None).await.unwrap();
+        self.service.start_reindex().await.unwrap();
         wait_finished(&self.service).await
     }
 
     pub fn repo_path(&self) -> PathBuf {
         self.repo.path().to_path_buf()
     }
+}
+
+/// Input a test knows to be valid, parsed as a front end would.
+pub fn request(input: SearchCodeInput) -> SearchRequest {
+    input.try_into().expect("valid search input")
+}
+
+pub fn chunk_id(id: impl Into<String>) -> ChunkId {
+    id.into().try_into().expect("valid chunk id")
 }
 
 pub async fn wait_finished(service: &Service) -> ReindexStatus {

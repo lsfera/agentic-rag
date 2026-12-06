@@ -3,7 +3,7 @@
 //! The sidecar reads the repository through git at a ref (never the working tree), chunks
 //! code with tree-sitter, embeds chunks with an Ollama model through rig, stores them in
 //! Qdrant, and answers `search_code` / `get_chunk` over MCP streamable HTTP. The contract
-//! with its consumer is `factory-context/contract-rag.md`.
+//! with its consumer is `docs/contract-rag.md`.
 
 pub mod chunk;
 pub mod config;
@@ -13,6 +13,7 @@ pub mod git;
 pub mod http;
 pub mod index;
 pub mod mcp;
+pub mod request;
 pub mod scope;
 pub mod service;
 pub mod store;
@@ -27,7 +28,7 @@ use crate::config::Config;
 use crate::embed::Embedder;
 use crate::git::GitRepo;
 use crate::index::Indexer;
-use crate::service::{Service, ServiceConfig};
+use crate::service::{ReindexError, Service, ServiceConfig};
 use crate::store::Store;
 
 /// Wires the service from configuration and the two external backends.
@@ -50,6 +51,7 @@ pub fn build_service(
         ServiceConfig {
             repo_slug: config.repo_slug.clone(),
             base_ref: config.base_ref.clone(),
+            query_timeout: config.query_timeout,
         },
         repo,
         indexer,
@@ -59,7 +61,7 @@ pub fn build_service(
 }
 
 /// Connects to the backends (retrying with backoff until they answer or `shutdown`), then
-/// optionally starts the first index build. Runs in the background; the HTTP server is up
+/// optionally starts the first index build, retrying that too. Runs in the background; the HTTP server is up
 /// meanwhile and reports `degraded` until this succeeds.
 pub async fn startup(service: Arc<Service>, index_on_start: bool, shutdown: CancellationToken) {
     let mut delay = Duration::from_secs(1);
@@ -76,14 +78,30 @@ pub async fn startup(service: Arc<Service>, index_on_start: bool, shutdown: Canc
             }
         }
     }
-    if index_on_start {
-        match service.start_reindex(None).await {
-            Ok(job) => tracing::info!(
-                job = job.job,
-                to_sha = job.to_sha,
-                "initial reindex started"
-            ),
-            Err(e) => tracing::error!(error = %e, "initial reindex not started"),
+    if !index_on_start {
+        return;
+    }
+    // The base ref may not exist yet (nothing fetched): keep trying, `/health` says why.
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match service.start_reindex().await {
+            Ok(job) => {
+                tracing::info!(
+                    job = job.job,
+                    to_sha = job.to_sha,
+                    "initial reindex started"
+                );
+                return;
+            }
+            Err(ReindexError::Conflict { .. }) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, retry_in_s = delay.as_secs(), "initial reindex not started");
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
         }
     }
 }

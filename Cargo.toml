@@ -49,6 +49,7 @@ uuid = "1"
 tempfile = "3"
 reqwest = { version = "0.13", features = ["json"] }
 rmcp = { version = "3.12", features = ["client", "transport-streamable-http-client-reqwest"] }
+testcontainers = "0.28"
 
 [profile.release]
 lto = "thin"

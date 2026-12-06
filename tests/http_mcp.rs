@@ -366,3 +366,48 @@ async fn mcp_rejects_unexpected_host_headers() {
         .unwrap();
     assert!(resp.status().is_client_error(), "{}", resp.status());
 }
+
+#[tokio::test]
+async fn only_the_base_ref_can_be_indexed() {
+    let s = Server::start().await;
+    let sha = s.h.repo.seed();
+    s.h.repo.git(&["checkout", "-q", "-b", "agent/work"]);
+    s.h.repo.write("src/poison.rs", "pub fn poison() {}\n");
+    let other = s.h.repo.commit("not on the base branch");
+    let post = async |ref_: &str| {
+        s.http
+            .post(s.url("/reindex"))
+            .json(&json!({"ref": ref_}))
+            .send()
+            .await
+            .unwrap()
+    };
+
+    // Existing refs in any other spelling, and hostile input.
+    for ref_ in [
+        "agent/work",
+        "HEAD",
+        other.as_str(),
+        sha.as_str(),
+        "--upload-pack=touch /tmp/x",
+        "main\nother",
+        "",
+    ] {
+        let resp = post(ref_).await;
+        assert_eq!(resp.status(), 400, "{ref_:?}");
+        let err: Value = resp.json().await.unwrap();
+        assert!(
+            err["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("only the base ref \"main\" can be indexed")),
+            "{ref_:?}: {err}"
+        );
+    }
+    assert_eq!(s.status().await.state, ReindexState::Idle);
+    assert_eq!(s.status().await.indexed_sha, None);
+
+    // Naming the base ref is the same as an empty request.
+    let accepted: ReindexAccepted = post("main").await.json().await.unwrap();
+    assert_eq!(accepted.to_sha, sha);
+    s.wait_idle().await;
+}

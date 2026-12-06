@@ -14,8 +14,12 @@ env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/agentic-rag
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: build ${{ matrix.platform }}
+    needs: ci
     strategy:
       matrix:
         include:

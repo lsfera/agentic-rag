@@ -1,4 +1,4 @@
-//! Which files are indexed (contract-rag.md, "Index scope").
+//! Which files are indexed (docs/contract-rag.md, "Index scope").
 
 use crate::contract::Lang;
 

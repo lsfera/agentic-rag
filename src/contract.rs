@@ -1,4 +1,4 @@
-//! Wire types of `factory-context/contract-rag.md` (contract_version 1).
+//! Wire types of `docs/contract-rag.md` (contract_version 1).
 //!
 //! Everything a consumer can observe over HTTP or MCP is defined here, so the
 //! golden tests in `tests/contract.rs` pin the contract in one place.
@@ -31,30 +31,30 @@ pub enum Lang {
 }
 
 impl Lang {
-    pub const ALL: [Lang; 7] = [
-        Lang::Rust,
-        Lang::Typescript,
-        Lang::Javascript,
-        Lang::Python,
-        Lang::Go,
-        Lang::Csharp,
-        Lang::Markdown,
+    pub const ALL: [Self; 7] = [
+        Self::Rust,
+        Self::Typescript,
+        Self::Javascript,
+        Self::Python,
+        Self::Go,
+        Self::Csharp,
+        Self::Markdown,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Lang::Rust => "rust",
-            Lang::Typescript => "typescript",
-            Lang::Javascript => "javascript",
-            Lang::Python => "python",
-            Lang::Go => "go",
-            Lang::Csharp => "csharp",
-            Lang::Markdown => "markdown",
+            Self::Rust => "rust",
+            Self::Typescript => "typescript",
+            Self::Javascript => "javascript",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Csharp => "csharp",
+            Self::Markdown => "markdown",
         }
     }
 
-    pub fn parse(s: &str) -> Option<Lang> {
-        Lang::ALL.into_iter().find(|l| l.as_str() == s)
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.as_str() == s)
     }
 }
 
@@ -66,7 +66,7 @@ pub enum HealthStatus {
 }
 
 /// `GET /health`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {
     pub status: HealthStatus,
     pub contract_version: u32,
@@ -81,14 +81,14 @@ pub struct Health {
 }
 
 /// `POST /reindex` body. An empty body means the configured base ref.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReindexRequest {
     #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
 }
 
 /// `202` reply of `POST /reindex`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReindexAccepted {
     pub job: String,
     pub from_sha: Option<String>,
@@ -96,14 +96,14 @@ pub struct ReindexAccepted {
 }
 
 /// `409` reply of `POST /reindex`: a job is already running. Callers treat it as success.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReindexConflict {
     pub error: String,
     pub job: String,
 }
 
 /// Error body of any non-2xx reply other than `409`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub error: String,
 }
@@ -117,7 +117,7 @@ pub enum ReindexState {
 }
 
 /// `GET /reindex/status`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReindexStatus {
     pub state: ReindexState,
     pub indexed_sha: Option<String>,
@@ -128,7 +128,7 @@ pub struct ReindexStatus {
 }
 
 /// Input of the `search_code` MCP tool.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchCodeInput {
     /// Natural-language or code query describing what to find.
@@ -171,7 +171,7 @@ pub struct SearchCodeOutput {
 }
 
 /// Input of the `get_chunk` MCP tool.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetChunkInput {
     /// A chunk id returned by `search_code`.
@@ -180,7 +180,7 @@ pub struct GetChunkInput {
 }
 
 /// Output of the `get_chunk` MCP tool.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChunkOutput {
     pub id: String,
     pub path: String,

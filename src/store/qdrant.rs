@@ -88,6 +88,17 @@ fn range(field: &str, r: Range) -> Condition {
     Condition::range(field, r)
 }
 
+fn point(generation: u64, chunk: Chunk, vector: Vec<f32>) -> Result<PointStruct, StoreError> {
+    let id = point_uuid(&chunk.id, generation).to_string();
+    let json = serde_json::to_value(ChunkPayload::new(chunk, generation)).map_err(corrupt)?;
+    let payload = Payload::try_from(json).map_err(corrupt)?;
+    Ok(PointStruct::new(id, vector, payload))
+}
+
+fn corrupt(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Corrupt(e.to_string())
+}
+
 /// `valid_from <= g < valid_to`.
 fn visible_at(generation: u64) -> Vec<Condition> {
     vec![
@@ -111,9 +122,7 @@ fn visible_at(generation: u64) -> Vec<Condition> {
 fn decode(
     payload: std::collections::HashMap<String, qdrant_client::qdrant::Value>,
 ) -> Result<ChunkPayload, StoreError> {
-    Payload::from(payload)
-        .deserialize()
-        .map_err(|e| StoreError::Corrupt(e.to_string()))
+    Payload::from(payload).deserialize().map_err(corrupt)
 }
 
 impl Store for QdrantStore {
@@ -170,7 +179,7 @@ impl Store for QdrantStore {
                 .map(|p| {
                     Payload::from(p.payload)
                         .deserialize::<IndexMeta>()
-                        .map_err(|e| StoreError::Corrupt(e.to_string()))
+                        .map_err(corrupt)
                 })
                 .transpose()
         })
@@ -179,10 +188,8 @@ impl Store for QdrantStore {
     fn save_meta(&self, meta: IndexMeta) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async move {
             let collection = self.meta_collection()?;
-            let payload = Payload::try_from(
-                serde_json::to_value(&meta).map_err(|e| StoreError::Corrupt(e.to_string()))?,
-            )
-            .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+            let payload = Payload::try_from(serde_json::to_value(&meta).map_err(corrupt)?)
+                .map_err(corrupt)?;
             self.client
                 .upsert_points(
                     UpsertPointsBuilder::new(
@@ -245,15 +252,10 @@ impl Store for QdrantStore {
     ) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async move {
             let collection = self.chunks()?.to_owned();
-            let mut points = Vec::with_capacity(items.len());
-            for (chunk, vector) in items {
-                let id = point_uuid(&chunk.id, generation).to_string();
-                let json = serde_json::to_value(ChunkPayload::new(chunk, generation))
-                    .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-                let payload =
-                    Payload::try_from(json).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-                points.push(PointStruct::new(id, vector, payload));
-            }
+            let points = items
+                .into_iter()
+                .map(|(chunk, vector)| point(generation, chunk, vector))
+                .collect::<Result<Vec<_>, _>>()?;
             for batch in points.chunks(UPSERT_BATCH) {
                 self.client
                     .upsert_points(UpsertPointsBuilder::new(&collection, batch.to_vec()).wait(true))
@@ -319,7 +321,7 @@ impl Store for QdrantStore {
         })
     }
 
-    fn gc(&self, committed: u64) -> BoxFut<'_, Result<(), StoreError>> {
+    fn gc(&self, oldest: u64) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async move {
             let collection = self.chunks()?.to_owned();
             self.client
@@ -328,7 +330,7 @@ impl Store for QdrantStore {
                         .points(Filter::must([range(
                             "valid_to",
                             Range {
-                                lte: Some(committed as f64),
+                                lte: Some(oldest as f64),
                                 ..Default::default()
                             },
                         )]))
@@ -346,12 +348,16 @@ impl Store for QdrantStore {
         generation: u64,
         limit: usize,
         lang: Option<Lang>,
+        paths: Option<Vec<String>>,
     ) -> BoxFut<'_, Result<Vec<Hit>, StoreError>> {
         Box::pin(async move {
             let collection = self.chunks()?.to_owned();
             let mut conditions = visible_at(generation);
             if let Some(lang) = lang {
                 conditions.push(Condition::matches("lang", lang.as_str().to_owned()));
+            }
+            if let Some(paths) = paths {
+                conditions.push(Condition::matches("path", paths));
             }
             let reply = self
                 .client
@@ -413,7 +419,7 @@ impl Store for QdrantStore {
                 )
                 .await
                 .map_err(unavailable)?;
-            Ok(reply.result.map(|r| r.count).unwrap_or(0))
+            Ok(reply.result.map_or(0, |r| r.count))
         })
     }
 }

@@ -4,14 +4,13 @@
 //! generations. Readers pin the committed generation `g` and see exactly the chunks with
 //! `valid_from <= g < valid_to`. A reindex writes generation `g + 1` next to `g`
 //! (new chunks get `valid_from = g + 1`; replaced ones get `valid_to = g + 1`), then commits
-//! by saving the meta record, then garbage-collects what `g + 1` no longer sees. Searches
-//! therefore never observe a half-built index, and a crashed reindex is undone by
+//! by saving the meta record, then garbage-collects what `g` no longer sees. What `g` sees is
+//! kept until the next commit, because readers may still be pinned to it. Searches therefore
+//! never observe a half-built or half-collected index, and a crashed reindex is undone by
 //! [`Store::rollback_above`].
 
-mod memory;
 mod qdrant;
 
-pub use memory::MemoryStore;
 pub use qdrant::QdrantStore;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +30,9 @@ pub struct IndexMeta {
     pub embed_model: String,
     pub dims: usize,
     pub contract_version: u32,
+    /// How the chunks were produced; a difference forces a full rebuild.
+    #[serde(default)]
+    pub settings: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,7 +41,7 @@ pub struct Hit {
     pub score: f32,
 }
 
-#[derive(Debug, Clone, thiserror::Error, PartialEq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum StoreError {
     #[error("vector store unavailable: {0}")]
     Unavailable(String),
@@ -69,14 +71,17 @@ pub trait Store: Send + Sync {
     fn close_paths(&self, paths: Vec<String>, at: u64) -> BoxFut<'_, Result<(), StoreError>>;
     /// Hides every open chunk from generation `at` on.
     fn close_all(&self, at: u64) -> BoxFut<'_, Result<(), StoreError>>;
-    /// Deletes chunks invisible at `committed` and later.
-    fn gc(&self, committed: u64) -> BoxFut<'_, Result<(), StoreError>>;
+    /// Deletes chunks invisible at generation `oldest` and later. `oldest` must be the oldest
+    /// generation a reader can still be pinned to.
+    fn gc(&self, oldest: u64) -> BoxFut<'_, Result<(), StoreError>>;
+    /// The nearest chunks visible at `generation`, optionally only of `lang` and `paths`.
     fn search(
         &self,
         vector: Vec<f32>,
         generation: u64,
         limit: usize,
         lang: Option<Lang>,
+        paths: Option<Vec<String>>,
     ) -> BoxFut<'_, Result<Vec<Hit>, StoreError>>;
     fn get(&self, id: String, generation: u64) -> BoxFut<'_, Result<Option<Chunk>, StoreError>>;
     fn count(&self, generation: u64) -> BoxFut<'_, Result<u64, StoreError>>;
@@ -112,10 +117,6 @@ impl ChunkPayload {
         }
     }
 
-    pub(crate) fn visible_at(&self, generation: u64) -> bool {
-        self.valid_from <= generation && generation < self.valid_to
-    }
-
     pub(crate) fn into_chunk(self) -> Chunk {
         Chunk {
             id: self.chunk_id,
@@ -134,9 +135,7 @@ impl ChunkPayload {
 pub(crate) fn point_uuid(chunk_id: &str, generation: u64) -> uuid::Uuid {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{chunk_id}:{generation}").as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_random_bytes(bytes).into_uuid()
+    uuid::Builder::from_random_bytes(std::array::from_fn(|i| digest[i])).into_uuid()
 }
 
 #[cfg(test)]
@@ -146,6 +145,11 @@ mod tests {
     #[test]
     fn point_ids_differ_per_generation_and_are_deterministic() {
         assert_eq!(point_uuid("abc", 1), point_uuid("abc", 1));
+        // Stored points are addressed by these ids: the derivation must not drift.
+        assert_eq!(
+            point_uuid("abc", 1).to_string(),
+            "bfcf0b9c-be9d-4208-b2cd-dd9a01c31a9a"
+        );
         assert_ne!(point_uuid("abc", 1), point_uuid("abc", 2));
         assert_ne!(point_uuid("abc", 1), point_uuid("abd", 1));
     }

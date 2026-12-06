@@ -61,7 +61,7 @@ async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env().context("invalid configuration")?;
     tracing::info!(
         repo = %config.repo_path.display(),
-        base_ref = config.base_ref,
+        base_ref = %config.base_ref,
         embed_url = config.embed_url,
         embed_model = config.embed_model,
         qdrant_url = config.qdrant_url,
@@ -70,11 +70,10 @@ async fn serve() -> anyhow::Result<()> {
         "starting agentic-rag"
     );
 
-    let embedder: Arc<dyn Embedder> = Arc::new(OllamaEmbedder::new(
-        &config.embed_url,
-        &config.embed_model,
-        config.embed_dims,
-    ));
+    let embedder: Arc<dyn Embedder> = Arc::new(
+        OllamaEmbedder::new(&config.embed_url, &config.embed_model, config.embed_dims)
+            .with_timeout(config.embed_timeout),
+    );
     let store: Arc<dyn Store> =
         Arc::new(QdrantStore::connect(&config.qdrant_url).context("invalid QDRANT_URL")?);
     let service = build_service(&config, embedder, store).context("could not build chunker")?;

@@ -13,10 +13,12 @@ use tokio::sync::OnceCell;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, thiserror::Error, PartialEq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum EmbedError {
     #[error("embedding backend unavailable: {0}")]
     Unavailable(String),
+    #[error("embedding backend did not answer within {0:?}")]
+    Timeout(Duration),
     #[error("embedding backend returned {got} vectors for {want} inputs")]
     Mismatch { got: usize, want: usize },
     #[error("embedding width {got} differs from the expected {want}")]
@@ -32,12 +34,17 @@ pub trait Embedder: Send + Sync {
     fn embed(&self, texts: Vec<String>) -> BoxFut<'_, Result<Vec<Vec<f32>>, EmbedError>>;
 }
 
+/// Default for [`OllamaEmbedder::with_timeout`]. Generous, because a full batch on a CPU or
+/// the first request after Ollama loads the model can take a while.
+pub const DEFAULT_EMBED_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Ollama `/api/embed` through rig-core.
 pub struct OllamaEmbedder {
     model_name: String,
     model: DynModel<Embedding>,
     dims: OnceCell<usize>,
     retries: u32,
+    timeout: Duration,
 }
 
 impl OllamaEmbedder {
@@ -52,15 +59,23 @@ impl OllamaEmbedder {
             model: client.embedding(model, dims).into(),
             dims: cell,
             retries: 3,
+            timeout: DEFAULT_EMBED_TIMEOUT,
         }
+    }
+
+    /// Bounds each request to the backend; rig's HTTP client has no timeout of its own.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     async fn call_once(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>, EmbedError> {
         let want = texts.len();
-        let response = self
-            .model
-            .call(texts)
+        // Dropping the call on expiry also drops the connection. Not retried: a backend that
+        // is merely slow would only get the same work queued again.
+        let response = tokio::time::timeout(self.timeout, self.model.call(texts))
             .await
+            .map_err(|_| EmbedError::Timeout(self.timeout))?
             .map_err(|e| EmbedError::Unavailable(e.to_string()))?;
         if response.embeddings.len() != want {
             return Err(EmbedError::Mismatch {

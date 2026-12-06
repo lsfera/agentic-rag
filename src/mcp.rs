@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{ContentBlock, Implementation, IntoContents, ServerCapabilities, ServerConfig};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
 use crate::contract::{ChunkOutput, GetChunkInput, SearchCodeInput, SearchCodeOutput};
-use crate::service::Service;
+use crate::request::{ChunkId, InvalidArgument, SearchRequest};
+use crate::service::{Service, ToolError};
 
 const INSTRUCTIONS: &str = "Semantic search over this repository's base branch (code, \
 GLOSSARY.md, docs/adr, docs/agents). Use search_code to find where something is implemented \
@@ -43,12 +44,9 @@ path_glob (gitignore-style, e.g. 'src/**/*.rs') or lang.",
     async fn search_code(
         &self,
         Parameters(input): Parameters<SearchCodeInput>,
-    ) -> Result<Json<SearchCodeOutput>, String> {
-        self.service
-            .search(input)
-            .await
-            .map(Json)
-            .map_err(|e| e.to_string())
+    ) -> Result<Json<SearchCodeOutput>, McpError> {
+        let request = SearchRequest::try_from(input)?;
+        Ok(Json(self.service.search(request).await?))
     }
 
     #[tool(
@@ -59,12 +57,25 @@ path_glob (gitignore-style, e.g. 'src/**/*.rs') or lang.",
     async fn get_chunk(
         &self,
         Parameters(input): Parameters<GetChunkInput>,
-    ) -> Result<Json<ChunkOutput>, String> {
-        self.service
-            .get_chunk(input.id)
-            .await
-            .map(Json)
-            .map_err(|e| e.to_string())
+    ) -> Result<Json<ChunkOutput>, McpError> {
+        let id = ChunkId::try_from(input.id)?;
+        Ok(Json(self.service.get_chunk(id).await?))
+    }
+}
+
+/// Why a tool call failed. This is where errors leave the front end: the message becomes an
+/// `isError` tool result.
+#[derive(Debug, thiserror::Error)]
+enum McpError {
+    #[error(transparent)]
+    InvalidArgument(#[from] InvalidArgument),
+    #[error(transparent)]
+    Tool(#[from] ToolError),
+}
+
+impl IntoContents for McpError {
+    fn into_contents(self) -> Vec<ContentBlock> {
+        self.to_string().into_contents()
     }
 }
 

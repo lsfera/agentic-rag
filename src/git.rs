@@ -9,6 +9,8 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::config::GitRef;
+
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("could not run git: {0}")]
@@ -72,9 +74,7 @@ impl GitRepo {
     }
 
     /// Resolves `git_ref` to a full commit SHA.
-    pub async fn resolve(&self, git_ref: &str) -> Result<String, GitError> {
-        crate::config::validate_ref("ref", git_ref)
-            .map_err(|_| GitError::InvalidRef(git_ref.to_owned()))?;
+    pub async fn resolve(&self, git_ref: &GitRef) -> Result<String, GitError> {
         let spec = format!("{git_ref}^{{commit}}");
         let out = self
             .run(&[
@@ -86,7 +86,7 @@ impl GitRepo {
             ])
             .await
             .map_err(|e| match e {
-                GitError::Failed { .. } => GitError::InvalidRef(git_ref.to_owned()),
+                GitError::Failed { .. } => GitError::InvalidRef(git_ref.to_string()),
                 other => other,
             })?;
         let sha = String::from_utf8_lossy(&out).trim().to_owned();
@@ -96,38 +96,16 @@ impl GitRepo {
         Ok(sha)
     }
 
-    /// Lists every blob reachable from `commit` (submodules and symlinks excluded).
+    /// Lists every blob reachable from `commit` (submodules, symlinks and non-UTF-8 paths
+    /// excluded).
     pub async fn ls_tree(&self, commit: &str) -> Result<Vec<TreeEntry>, GitError> {
         let out = self
             .run(&["ls-tree", "-r", "-l", "-z", "--full-tree", commit])
             .await?;
-        let mut entries = Vec::new();
-        for record in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-            let record = std::str::from_utf8(record)
-                .map_err(|_| GitError::Parse("non-UTF-8 path in ls-tree output".into()))?;
-            let (meta, path) = record
-                .split_once('\t')
-                .ok_or_else(|| GitError::Parse(record.to_owned()))?;
-            let mut fields = meta.split_whitespace();
-            let (Some(mode), Some(kind), Some(blob), Some(size)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                return Err(GitError::Parse(record.to_owned()));
-            };
-            // 120000 is a symlink: its "content" is a path, not source.
-            if kind != "blob" || mode == "120000" {
-                continue;
-            }
-            let size = size
-                .parse()
-                .map_err(|_| GitError::Parse(record.to_owned()))?;
-            entries.push(TreeEntry {
-                path: path.to_owned(),
-                blob: blob.to_owned(),
-                size,
-            });
-        }
-        Ok(entries)
+        out.split(|&b| b == 0)
+            .filter(|r| !r.is_empty())
+            .filter_map(|r| parse_tree_record(r).transpose())
+            .collect()
     }
 
     /// Paths that differ between two commits. Renames appear as a delete plus an add.
@@ -144,13 +122,12 @@ impl GitRepo {
                 "--",
             ])
             .await?;
-        out.split(|&b| b == 0)
+        Ok(out
+            .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
-            .map(|p| {
-                String::from_utf8(p.to_vec())
-                    .map_err(|_| GitError::Parse("non-UTF-8 path in diff output".into()))
-            })
-            .collect()
+            .filter_map(utf8_path)
+            .map(str::to_owned)
+            .collect())
     }
 
     /// Reads blobs in one `git cat-file --batch` process, in input order.
@@ -181,6 +158,41 @@ impl GitRepo {
         }
         parse_batch(&output.stdout, blobs.len())
     }
+}
+
+/// Parses one `ls-tree -l` record, `<mode> <type> <sha> <size>\t<path>`. `None` for entries
+/// that are not indexable files.
+fn parse_tree_record(record: &[u8]) -> Result<Option<TreeEntry>, GitError> {
+    let bad = || GitError::Parse(String::from_utf8_lossy(record).into_owned());
+    let tab = record.iter().position(|&b| b == b'\t').ok_or_else(bad)?;
+    let meta = std::str::from_utf8(&record[..tab]).map_err(|_| bad())?;
+    let Some(path) = utf8_path(&record[tab + 1..]) else {
+        return Ok(None);
+    };
+    let mut fields = meta.split_whitespace();
+    let (Some(mode), Some(kind), Some(blob), Some(size)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(bad());
+    };
+    // 120000 is a symlink: its "content" is a path, not source.
+    if kind != "blob" || mode == "120000" {
+        return Ok(None);
+    }
+    Ok(Some(TreeEntry {
+        path: path.to_owned(),
+        blob: blob.to_owned(),
+        size: size.parse().map_err(|_| bad())?,
+    }))
+}
+
+/// Paths travel through the API as JSON strings, so a file named otherwise is not indexed.
+fn utf8_path(path: &[u8]) -> Option<&str> {
+    std::str::from_utf8(path)
+        .inspect_err(|_| {
+            tracing::debug!(path = %String::from_utf8_lossy(path), "skipping non-UTF-8 path");
+        })
+        .ok()
 }
 
 /// Parses `<sha> <type> <size>\n<content>\n` records.
