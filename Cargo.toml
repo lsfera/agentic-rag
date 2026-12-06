@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Embeddings (Ollama) through rig.
-rig-core = { version = "=0.47.1", features = ["reqwest"] }
+rig-core = { version = "=0.47.2", features = ["reqwest"] }
 # Vector storage. rig-qdrant is not used for writes: it assigns random point ids and has
 # no delete API, which rules out incremental, generation-tagged indexing.
 qdrant-client = "1.20"
