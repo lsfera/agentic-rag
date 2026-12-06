@@ -325,6 +325,57 @@ async fn a_second_reindex_while_one_runs_is_a_conflict() {
     common::wait_finished(&h.service).await;
 }
 
+/// Two PRs merge close together: the second request arrives while the first job runs, after
+/// that job resolved the ref. The caller treats the conflict as success, so the service must
+/// index the second merge by itself.
+#[tokio::test]
+async fn a_request_that_meets_a_running_job_is_not_lost() {
+    let h = Harness::new(&[]).await;
+    let first_head = h.repo.seed();
+    h.embedder.set_gate(false);
+    let first = h.service.start_reindex().await.unwrap();
+    assert_eq!(first.to_sha, first_head);
+
+    h.repo
+        .write("src/second_pr.rs", "pub fn second_pr_merged() {}\n");
+    let second_head = h.repo.commit("second PR");
+    assert!(matches!(
+        h.service.start_reindex().await,
+        Err(ReindexError::Conflict { .. })
+    ));
+
+    h.embedder.set_gate(true);
+    let status = common::wait_finished(&h.service).await;
+    assert_eq!(status.state, ReindexState::Idle, "{status:?}");
+    assert_eq!(status.indexed_sha.as_deref(), Some(second_head.as_str()));
+    let found = h
+        .service
+        .search(common::request(query("second_pr_merged")))
+        .await
+        .unwrap();
+    assert_eq!(found.indexed_sha, second_head);
+    assert!(found.results.iter().any(|r| r.path == "src/second_pr.rs"));
+}
+
+/// Any number of requests during one job collapse into a single follow-up.
+#[tokio::test]
+async fn requests_during_a_job_coalesce_into_one_follow_up() {
+    let h = Harness::new(&[]).await;
+    h.repo.seed();
+    h.embedder.set_gate(false);
+    h.service.start_reindex().await.unwrap();
+    for _ in 0..3 {
+        assert!(h.service.start_reindex().await.is_err());
+    }
+    h.embedder.set_gate(true);
+    common::wait_finished(&h.service).await;
+    // The follow-up found nothing new, and nothing is left running or queued.
+    let sha = h.service.status().await.indexed_sha;
+    assert!(h.service.start_reindex().await.is_ok());
+    let after = common::wait_finished(&h.service).await;
+    assert_eq!(after.indexed_sha, sha);
+}
+
 #[tokio::test]
 async fn tool_arguments_are_parsed_before_they_reach_the_service() {
     let h = Harness::new(&[]).await;

@@ -111,7 +111,7 @@ next to the old one.
 | | |
 |---|---|
 | `GET /health` | Status, `indexed_sha`, chunk count, and a `detail` field when degraded. Served from memory. |
-| `POST /reindex` | Reindexes `RAG_BASE_REF`; the body is empty or names that ref. Replies `202` with the job, `409` while a job runs, `400` for any other ref or an unresolvable one. |
+| `POST /reindex` | Reindexes `RAG_BASE_REF`; the body is empty or names that ref. Replies `202` with the job, `409` while a job runs (the request is remembered and one follow-up job runs, however many arrive), `400` for any other ref or an unresolvable one. |
 | `GET /reindex/status` | `idle`, `running` or `failed`, with the error. |
 | `/mcp` | MCP streamable HTTP (stateless, JSON responses) with tools `search_code(query, k?, path_glob?, lang?)` and `get_chunk(id)`. Failures come back as tool results with `isError: true`, so the model can read them. |
 

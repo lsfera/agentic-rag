@@ -53,8 +53,15 @@ pub enum ReindexError {
 #[derive(Debug, Clone)]
 enum Job {
     Idle,
-    Running { job: String },
-    Failed { job: String, error: String },
+    /// `again`: a request came in meanwhile, so the base ref may have moved on.
+    Running {
+        job: String,
+        again: bool,
+    },
+    Failed {
+        job: String,
+        error: String,
+    },
 }
 
 /// Why `/health` reports `degraded`. Kept per cause, so that one backend answering does not
@@ -208,7 +215,7 @@ impl Service {
             .map(|m| m.indexed_sha.clone());
         let (state, job, error) = match self.job.lock().await.clone() {
             Job::Idle => (ReindexState::Idle, None, None),
-            Job::Running { job } => (ReindexState::Running, Some(job), None),
+            Job::Running { job, .. } => (ReindexState::Running, Some(job), None),
             Job::Failed { job, error } => (ReindexState::Failed, Some(job), Some(error)),
         };
         ReindexStatus {
@@ -226,12 +233,32 @@ impl Service {
 
     /// Starts a reindex of the base ref in the background. There is no choice of ref: the
     /// index is shared, and every agent can reach the front end that triggers this.
+    ///
+    /// While a job runs this is a conflict, but the request is remembered: the job that is
+    /// running may have resolved the ref before the caller's merge landed, so one more job
+    /// follows it. Callers treat the conflict as success and must not be left with a stale index.
     pub async fn start_reindex(self: &Arc<Self>) -> Result<ReindexAccepted, ReindexError> {
-        let base = &self.cfg.base_ref;
         let mut job = self.job.lock().await;
-        if let Job::Running { job } = &*job {
-            return Err(ReindexError::Conflict { job: job.clone() });
+        if let Job::Running { job: id, again } = &mut *job {
+            *again = true;
+            return Err(ReindexError::Conflict { job: id.clone() });
         }
+        let accepted = self.begin(job).await?;
+        self.launch(&accepted);
+        Ok(accepted)
+    }
+
+    fn launch(self: &Arc<Self>, accepted: &ReindexAccepted) {
+        tokio::spawn(Arc::clone(self).run_job(accepted.job.clone(), accepted.to_sha.clone()));
+    }
+
+    /// Resolves the base ref and marks the job running; [`Service::launch`] runs it. Takes the job lock so that a follow-up job
+    /// starts without a moment in which the service looks idle.
+    async fn begin(
+        self: &Arc<Self>,
+        mut job: tokio::sync::MutexGuard<'_, Job>,
+    ) -> Result<ReindexAccepted, ReindexError> {
+        let base = &self.cfg.base_ref;
         let resolved = self.repo.resolve(base).await;
         self.problems().base_ref = resolved
             .as_ref()
@@ -254,10 +281,11 @@ impl Service {
                 .map_or(0, |d| d.as_millis()),
             self.job_counter.fetch_add(1, Ordering::SeqCst)
         );
-        *job = Job::Running { job: id.clone() };
+        *job = Job::Running {
+            job: id.clone(),
+            again: false,
+        };
         drop(job);
-
-        tokio::spawn(Arc::clone(self).run_job(id.clone(), to_sha.clone()));
 
         Ok(ReindexAccepted {
             job: id,
@@ -302,7 +330,16 @@ impl Service {
                 }
             }
         };
-        *self.job.lock().await = next;
+        let mut job = self.job.lock().await;
+        let again = matches!(&*job, Job::Running { again: true, .. });
+        *job = next;
+        if again {
+            tracing::info!("a reindex was requested meanwhile; running another");
+            match self.begin(job).await {
+                Ok(accepted) => self.launch(&accepted),
+                Err(e) => tracing::warn!(error = %e, "the follow-up reindex did not start"),
+            }
+        }
     }
 
     /// [`Service::ensure_ready`] for a caller that cannot wait as long as startup does.

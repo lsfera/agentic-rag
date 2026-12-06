@@ -72,7 +72,7 @@ volumes:
 | Method | Path | Request | Response |
 |---|---|---|---|
 | GET | `/health` | n/a | `200 {"status":"ok\|degraded","contract_version":1,"indexed_sha":"<sha>\|null","collection":"<name>\|null","chunks":<n>,"embed_model":"<m>","detail"?:"<why degraded>"}`. Always `200` while the process is up. `collection` is `null` until Ollama and Qdrant have been reached |
-| POST | `/reindex` | An empty body, or `{"ref"?: "<RAG_BASE_REF>"}`. Only the base ref can be indexed | `202 {"job":"<id>","from_sha":"<sha>\|null","to_sha":"<sha>"}`. `409 {"error","job"}` if a job is already running (the caller treats it as success). `400 {"error"}` for any other ref, a base ref that cannot be resolved, or a malformed body |
+| POST | `/reindex` | An empty body, or `{"ref"?: "<RAG_BASE_REF>"}`. Only the base ref can be indexed | `202 {"job":"<id>","from_sha":"<sha>\|null","to_sha":"<sha>"}`. `409 {"error","job"}` if a job is already running (the caller treats it as success: the request is remembered, and one more job runs when the current one ends, so a merge that landed meanwhile is indexed). `400 {"error"}` for any other ref, a base ref that cannot be resolved, or a malformed body |
 | GET | `/reindex/status` | n/a | `200 {"state":"idle\|running\|failed","indexed_sha":…,"job"?:…,"error"?:…}` |
 | POST | `/mcp` | MCP streamable HTTP, **stateless** (no `Mcp-Session-Id`), `application/json` responses | see the tools below. A `Host` header outside `RAG_ALLOWED_HOSTS` gets `403` |
 
