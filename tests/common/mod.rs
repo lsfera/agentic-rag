@@ -54,7 +54,7 @@ impl TestQdrant {
         let url = format!(
             "http://{}:{}",
             container.get_host().await.unwrap(),
-            container.get_host_port_ipv4(6334.tcp()).await.unwrap()
+            Self::published_port(&container).await
         );
         let store = Arc::new(QdrantStore::connect(&url).unwrap());
         Self {
@@ -62,6 +62,20 @@ impl TestQdrant {
             store,
             _container: container,
         }
+    }
+
+    /// Docker publishes the port a moment after the log line appears, and asking at once can
+    /// fail with `PortNotExposed`. That is a race in the runtime, not something to fail on.
+    async fn published_port(container: &ContainerAsync<GenericImage>) -> u16 {
+        let mut last = None;
+        for _ in 0..50 {
+            match container.get_host_port_ipv4(6334.tcp()).await {
+                Ok(port) => return port,
+                Err(e) => last = Some(e),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("Qdrant's port was never published: {last:?}");
     }
 
     /// Total stored points, visible or not.
